@@ -32,6 +32,7 @@ mod host;
 mod i18n;
 mod icons;
 mod keyboard;
+mod launcher_progress;
 mod media;
 mod moon;
 mod notifications;
@@ -67,6 +68,10 @@ pub const APP_ID: &str = "io.github.danielhanzs.CosmicExtAppletCtrlSpace";
 pub(crate) static FORCED_TINY_SKIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn main() -> cosmic::iced::Result {
+    // `--toggle`: fast path before tracing init so Ctrl+Space responds immediately.
+    if std::env::args().any(|a| a == "--toggle") {
+        std::process::exit(shortcut::send());
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -77,10 +82,6 @@ fn main() -> cosmic::iced::Result {
     if std::env::args().any(|a| a == "--check") {
         check::run();
         return Ok(());
-    }
-    // `--toggle`: opens or closes the popup of the Ctrl Space on the panel.
-    if std::env::args().any(|a| a == "--toggle") {
-        std::process::exit(shortcut::send());
     }
     // `--settings [card]`: the settings window, on that card's page.
     let mut args = std::env::args().skip_while(|a| a != "--settings");

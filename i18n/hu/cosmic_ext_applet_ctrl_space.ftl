@@ -670,3 +670,5 @@ corner-bottom-right = Jobb alul
 standalone-unsupported = Ez az asztali környezet nem támogatja a layer-shell protokollt, ami az önálló Ctrl Space-hez szükséges.
 edit-widgets = Widgetek szerkesztése
 quit = Kilépés
+panel-filter = Panelelemek szűrése…
+island-panel-hint = Élő média, időzítők, felvételek, megbeszélések és adatvédelmi jelzők.

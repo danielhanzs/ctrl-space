@@ -428,6 +428,8 @@ pub struct App {
     frost_epoch: u64,
     /// True while the popup is using coarse 1-rect-per-island blur during entrance.
     frost_coarse: bool,
+    /// When the last coarse blur region was sent to the compositor.
+    frost_sent: Option<Instant>,
     net: Network,
     bt: Bluetooth,
     battery: Option<BatteryState>,
@@ -583,6 +585,10 @@ pub struct App {
     vms_busy: Vec<String>,
     /// KDE Connect's devices in reach (None: not running).
     phone: Option<Vec<phone::Device>>,
+    /// Live incoming/active KDE Connect phone call shown in the Dynamic Island.
+    phone_call: Option<PhoneCall>,
+    /// Live app download/file-copy progress reported over Unity LauncherEntry D-Bus.
+    app_progress: Vec<crate::launcher_progress::Entry>,
     /// systemd's services: the user's (or the system's), searched, being
     /// acted on, and what last went wrong.
     services_user: bool,
@@ -950,6 +956,9 @@ pub enum Message {
     VmDone(String),
     Phone(Option<Vec<phone::Device>>),
     PhoneChanged,
+    PhoneCall(phone::CallEvent),
+    DismissCall,
+    LauncherProgress(crate::launcher_progress::Update),
     /// To a device by its id: a plugin's method ("findmyphone", "ring").
     PhoneSend(String, &'static str, &'static str),
     /// The clipboard read, to send to the device as text.
@@ -1275,6 +1284,9 @@ pub enum Message {
     LayerUnfocused(window::Id),
     Tray(crate::tray::Event),
     WindowOpened(window::Id, iced::Size),
+    /// Deferred background refresh dispatched 75 ms after opening so surface creation
+    /// and the first 60 fps entrance frames never wait on D-Bus or disk reads.
+    OpenRefresh(window::Id),
     /// Fallback timer to open a deferred GPU fullscreen surface if its named output isn't connected.
     PendingFullscreen,
     None,
@@ -1282,6 +1294,13 @@ pub enum Message {
 
 /// The header's two menus: what acts on the user (locking, logging out)
 /// under their name, what acts on the machine under the power button.
+#[derive(Clone, Debug)]
+struct PhoneCall {
+    caller: String,
+    talking: bool,
+    since: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeaderMenu {
     Account,
@@ -1895,13 +1914,31 @@ impl App {
     }
 
     fn fullscreen_layer_output(&self) -> (desktop_widgets::IcedOutput, Option<(u32, u32)>) {
-        let panels = cosmic::applet::cosmic_panel_config::CosmicPanelContainerConfig::load().unwrap_or_else(|(_, partial)| partial);
-        if let Some(name) = widgets::fullscreen_output_from(&panels)
+        static CACHE: std::sync::LazyLock<
+            std::sync::Mutex<Option<(Instant, Option<String>, widgets::SafeInsets)>>,
+        > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+        let cached = CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (target_name, cached_insets) = match cached {
+            Some((at, name, insets)) if at.elapsed() < Duration::from_secs(30) => (name, Some(insets)),
+            _ => {
+                let panels = cosmic::applet::cosmic_panel_config::CosmicPanelContainerConfig::load()
+                    .unwrap_or_else(|(_, partial)| partial);
+                let name = widgets::fullscreen_output_from(&panels);
+                let insets = name
+                    .as_deref()
+                    .map(|n| widgets::panel_insets_from(&panels, n))
+                    .unwrap_or_default();
+                *CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((Instant::now(), name.clone(), insets));
+                (name, Some(insets))
+            }
+        };
+        if let Some(name) = target_name
             && let Some(entry) = self.desktop_outputs.iter().find(|o| o.name == name)
         {
             // Less what the panels and docks there keep to themselves: the
             // surface's size until the compositor says it (`WindowOpened`).
-            let insets = widgets::panel_insets_from(&panels, &name);
+            let insets = cached_insets.unwrap_or_default();
             let less = |all: u32, a: i32, b: i32| all.saturating_sub((a + b).max(0) as u32);
             let size = (less(entry.size.0, insets.left, insets.right), less(entry.size.1, insets.top, insets.bottom));
             return (desktop_widgets::IcedOutput::Output(entry.wl_output.clone()), Some(size));
@@ -1931,6 +1968,7 @@ impl App {
         self.far_panels = self.read_far_panels();
         // A new surface: its blur asked for afresh, whatever the last one had.
         self.frost_epoch += 1;
+        self.frost_sent = None;
         self.header_menu = None;
         if self.page != Page::Password {
             self.page = self.home();
@@ -1949,53 +1987,8 @@ impl App {
         self.cheer();
         self.weather_index = 0;
         let mut tasks = Vec::new();
-        if self.mode.hosts_widgets() {
-            self.fullscreen_size = None;
-            self.widgets_idle_since = None;
-            if self.grid_overlay.is_some() {
-                tasks.push(self.close_grid_overlay());
-            }
-            self.applet_popup_open = true;
-            tasks.push(self.reconcile_widgets());
-            if !private() {
-                if crate::config::newer("alarms.json", &mut self.alarms_seen) {
-                    self.alarms = crate::config::load_alarms();
-                }
-                if crate::config::newer("habits.json", &mut self.habits_seen) {
-                    self.habits = crate::habits::load();
-                }
-                self.clipboard_fresh();
-                if self.prefs.sections.contains(&Section::Clipboard) {
-                    tasks.push(self.read_clipboard_thumbs());
-                }
-            }
-        } else {
-            // The icon's tooltip goes: libcosmic leaves it under the popup.
-            tasks.push(cosmic::task::message(cosmic::Action::Surface(surface::Action::DestroyTooltipPopup)));
-        }
-        // The calendar opens on today, whatever month was left shown.
-        let today = self.now.date();
-        if let Some(t) = notify_widgets {
-            tasks.push(t);
-        }
-        if self.visible != today.first_of_month() {
-            self.selected = today;
-            self.visible = today.first_of_month();
-            self.week_shown = None;
-            tasks.push(self.load_events());
-        }
-        if self.solo.is_some() {
-            // An icon's own popup: its card's alone, the whole popup's still to read.
-            tasks.extend(self.read_shown());
-        } else if self.read_on_open.is_none_or(|at| at.elapsed() > REREAD) {
-            self.read_on_open = Some(Instant::now());
-            tasks.extend(self.read_shown());
-            // Waiting updates counted again: they may have been installed
-            // since (the hourly count would show them for up to an hour).
-            if self.updates > 0 {
-                tasks.push(self.update(Message::CheckUpdates));
-            }
-        }
+        // Send Wayland surface creation FIRST so the compositor maps the popup
+        // immediately from warm cached state without waiting on D-Bus or disk I/O.
         if !self.mode.has_panel() {
             use cosmic::iced::platform_specific::runtime::wayland::layer_surface::{
                 IcedMargin, SctkLayerSurfaceSettings,
@@ -2143,6 +2136,27 @@ impl App {
                 None,
             )));
         }
+        if self.mode.hosts_widgets() {
+            self.fullscreen_size = None;
+            self.widgets_idle_since = None;
+            if self.grid_overlay.is_some() {
+                tasks.push(self.close_grid_overlay());
+            }
+            self.applet_popup_open = true;
+            tasks.push(self.reconcile_widgets());
+        } else {
+            // The icon's tooltip goes: libcosmic leaves it under the popup.
+            tasks.push(cosmic::task::message(cosmic::Action::Surface(surface::Action::DestroyTooltipPopup)));
+        }
+        if let Some(t) = notify_widgets {
+            tasks.push(t);
+        }
+        // Defer disk freshness checks and D-Bus/subprocess refreshes slightly so
+        // the opening frames run uncontested at 60 fps.
+        tasks.push(run(async move {
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            Message::OpenRefresh(id)
+        }));
         Task::batch(tasks)
     }
 
@@ -2953,8 +2967,15 @@ impl App {
         match section {
             Section::Island => {
                 self.media.is_some()
+                    || self.phone_call.is_some()
+                    || !self.app_progress.is_empty()
                     || self.meeting().is_some()
                     || self.pomodoro.started()
+                    || self.recording.is_some()
+                    || !self.timers.is_empty()
+                    || (self.inhibit.is_some() && self.awake_until.is_some())
+                    || self.island_weather_alert().is_some()
+                    || self.island_battery_live().is_some()
                     || !self.camera.is_empty()
                     || !self.audio.recording.is_empty()
             }
@@ -3077,7 +3098,7 @@ impl App {
                 // (or the column before). A side panel slides in first: under it nothing of
                 // this showed. All in place by the end of `INTRO`, when the frames may stop:
                 // the cards past the sixth come with it.
-                let wait = if self.prefs.layout.side().is_some() { 0.15 } else { 0.0 };
+                let wait = if self.prefs.layout.side().is_some() { 0.06 } else { 0.0 };
                 let turn = if self.prefs.entrance == Entrance::Columns { at as f32 * 0.12 } else { column.len() as f32 * 0.07 };
                 let start = wait + turn.min(INTRO.as_secs_f32() - ENTER - 0.05 - wait);
                 let away = since.map_or(0.0, |t| 1.0 - self.entered(t - start));
@@ -3890,12 +3911,34 @@ impl App {
             && (self.toggled.is_some_and(|(_, at)| within(at, FOLD)) || self.notified.is_some_and(|(_, at)| within(at, FOLD + Duration::from_millis(50))))
     }
 
+    pub(super) fn island_weather_alert(&self) -> Option<weather_alerts::Alert> {
+        self.prefs
+            .weather_alerts
+            .then(|| self.weather.as_ref().and_then(weather_alerts::upcoming))
+            .flatten()
+    }
+
+    pub(super) fn island_battery_live(&self) -> Option<(&BatteryState, bool)> {
+        let b = self.battery.as_ref()?;
+        if b.charging && self.plugged.is_some_and(|at| at.elapsed() < Duration::from_secs(15)) {
+            Some((b, true))
+        } else if self.prefs.low_battery_badge && !b.charging && b.percent <= 20.0 {
+            Some((b, false))
+        } else {
+            None
+        }
+    }
+
     /// Uses 1 s ticks when live UI/timers need second precision, and 15 s
     /// when idle to cut wakeups and CPU usage.
     fn tick_interval(&self) -> Duration {
         let fast = self.popup.is_some()
             || !self.prefs.desktop_stacks.is_empty()
             || !self.timers.is_empty()
+            || self.recording.is_some()
+            || self.phone_call.is_some()
+            || !self.app_progress.is_empty()
+            || self.plugged.is_some_and(|at| at.elapsed() < Duration::from_secs(16))
             || self.pomodoro.running()
             || self.awake_until.is_some()
             || self.prefs.eye_care
@@ -4722,6 +4765,7 @@ impl cosmic::Application for App {
             query: String::new(),
             frost_epoch: 0,
             frost_coarse: false,
+            frost_sent: None,
             net: Network::default(),
             bt: Bluetooth::default(),
             battery: None,
@@ -4820,6 +4864,8 @@ impl cosmic::Application for App {
             vms: None,
             vms_busy: Vec::new(),
             phone: None,
+            phone_call: None,
+            app_progress: Vec::new(),
             services_user: false,
             services: None,
             services_query: String::new(),
@@ -5569,6 +5615,11 @@ impl cosmic::Application for App {
                 } else if old.desktop_stacks.is_empty() && !self.prefs.desktop_stacks.is_empty() && preview().is_none() {
                     widgets::ensure_running(false);
                 }
+                if (!old.sections.contains(&Section::Island) && self.prefs.sections.contains(&Section::Island))
+                    || (old.hidden_in_popup(Section::Island) && !self.prefs.hidden_in_popup(Section::Island))
+                {
+                    tasks.push(self.refresh(Source::Media));
+                }
                 if self.mode.owns_session()
                     && ((old.layout != Layout::Fullscreen && self.prefs.layout == Layout::Fullscreen)
                         || (!old.is_pinned(Section::Notifications) && self.prefs.is_pinned(Section::Notifications)))
@@ -6047,6 +6098,41 @@ impl cosmic::Application for App {
             Message::Phone(_) if private() => self.phone = Some(phone::preview(T.section_phone)),
             Message::Phone(devices) => self.phone = devices,
             Message::PhoneChanged => return run(async { Message::Phone(phone::devices().await) }),
+            Message::PhoneCall(ev) => match ev {
+                phone::CallEvent::Ringing { caller } => {
+                    self.phone_call = Some(PhoneCall { caller, talking: false, since: Instant::now() });
+                }
+                phone::CallEvent::Talking { caller } => {
+                    let since = self
+                        .phone_call
+                        .as_ref()
+                        .filter(|c| c.talking)
+                        .map_or_else(Instant::now, |c| c.since);
+                    self.phone_call = Some(PhoneCall { caller, talking: true, since });
+                }
+                phone::CallEvent::Ended => self.phone_call = None,
+            },
+            Message::DismissCall => self.phone_call = None,
+            Message::LauncherProgress(u) => {
+                if !u.visible || u.progress >= 1.0 {
+                    self.app_progress.retain(|e| e.app_uri != u.app_uri);
+                } else if let Some(entry) = self.app_progress.iter_mut().find(|e| e.app_uri == u.app_uri) {
+                    entry.progress = u.progress;
+                    entry.updated_at = Instant::now();
+                } else {
+                    if self.app_progress.len() >= 4
+                        && let Some((oldest, _)) = self.app_progress.iter().enumerate().min_by_key(|(_, e)| e.updated_at)
+                    {
+                        self.app_progress.remove(oldest);
+                    }
+                    self.app_progress.push(crate::launcher_progress::Entry {
+                        app_uri: u.app_uri,
+                        name: u.name,
+                        progress: u.progress,
+                        updated_at: Instant::now(),
+                    });
+                }
+            }
             Message::PhoneSend(id, plugin, method) => return fire(phone::send(id, plugin, method, None)),
             Message::PhoneClipboard(id) => {
                 return cosmic::iced::clipboard::read().map(move |text| cosmic::action::app(Message::PhoneShareText(id.clone(), text)));
@@ -6318,6 +6404,7 @@ impl cosmic::Application for App {
                 let theme = cosmic::theme::active();
                 let coarse = self.prefs.animate && self.prefs.islands && self.opened.elapsed() < INTRO;
                 self.frost_coarse = coarse;
+                self.frost_sent = Some(Instant::now());
                 // Frosted applets off: no blur at all.
                 let region = theme.transparent.then(|| {
                     if coarse {
@@ -6344,6 +6431,10 @@ impl cosmic::Application for App {
                     for (ends, _, _) in &mut self.timers {
                         *ends = ends.checked_sub(slept).unwrap_or(now);
                     }
+                }
+                self.app_progress.retain(|e| e.updated_at.elapsed() <= Duration::from_secs(120));
+                if self.phone_call.as_ref().is_some_and(|c| !c.talking && c.since.elapsed() > Duration::from_secs(60)) {
+                    self.phone_call = None;
                 }
                 // The widgets ask only with the sliders on the desktop: the
                 // asking stutters the whole screen, and the editor opens into it.
@@ -6551,6 +6642,9 @@ impl cosmic::Application for App {
                 if self.frost_coarse && self.opened.elapsed() >= INTRO {
                     self.frost_coarse = false;
                     self.frost_epoch += 1;
+                    self.frost_sent = None;
+                } else if self.frost_coarse && self.frost_sent.is_some_and(|at| at.elapsed() < Duration::from_millis(32)) {
+                    return Task::none();
                 }
                 if let Some(panes) = frost::take_moved(self.frost_epoch) {
                     return self.update(Message::Frost(self.frost_epoch, panes));
@@ -7959,12 +8053,61 @@ impl cosmic::Application for App {
             // less its panels and docks. A layer surface's first size comes
             // with its opening, not as a resize.
             Message::WindowOpened(id, size) => {
+                if self.popup == Some(id) && self.opened.elapsed() < Duration::from_millis(250) {
+                    // Sync the 60 fps entrance animation to when the compositor maps the surface.
+                    self.opened = Instant::now();
+                }
                 if self.mode.hosts_widgets() && self.popup == Some(id) {
                     let next = (size.width.round() as u32, size.height.round() as u32);
                     if next.0 >= 320 && next.1 >= 240 {
                         self.fullscreen_size = Some(next);
                     }
                 }
+            }
+            Message::OpenRefresh(id) => {
+                if self.popup != Some(id) {
+                    return Task::none();
+                }
+                let mut tasks = Vec::new();
+                if self.mode.hosts_widgets() && !private() {
+                    if crate::config::newer("alarms.json", &mut self.alarms_seen) {
+                        self.alarms = crate::config::load_alarms();
+                    }
+                    if crate::config::newer("habits.json", &mut self.habits_seen) {
+                        self.habits = crate::habits::load();
+                    }
+                    self.clipboard_fresh();
+                    if self.prefs.sections.contains(&Section::Clipboard) {
+                        tasks.push(self.read_clipboard_thumbs());
+                    }
+                }
+                // The calendar opens on today, whatever month was left shown.
+                let today = self.now.date();
+                if self.visible != today.first_of_month() {
+                    self.selected = today;
+                    self.visible = today.first_of_month();
+                    self.week_shown = None;
+                    tasks.push(self.load_events());
+                }
+                if self.solo.is_some() {
+                    // An icon's own popup: its card's alone, the whole popup's still to read.
+                    tasks.extend(self.read_shown());
+                } else if self.read_on_open.is_none_or(|at| at.elapsed() > REREAD) {
+                    self.read_on_open = Some(Instant::now());
+                    tasks.extend(self.read_shown());
+                    // Waiting updates counted again: they may have been installed
+                    // since (the hourly count would show them for up to an hour).
+                    if self.updates > 0 {
+                        tasks.push(self.update(Message::CheckUpdates));
+                    }
+                } else if self.media.as_ref().is_some_and(|m| m.art.is_none())
+                    && self.prefs.sections.contains(&Section::Island)
+                    && !self.prefs.hidden_in_popup(Section::Island)
+                {
+                    // Cover art is skipped while the popup is closed; fetch it if opened within REREAD.
+                    tasks.push(self.refresh(Source::Media));
+                }
+                return Task::batch(tasks);
             }
             Message::WindowResized(id, size) => {
                 if self.mode.hosts_widgets() && self.popup == Some(id) {
@@ -8201,6 +8344,10 @@ impl cosmic::Application for App {
         {
             subs.push(phone::changes().map(|()| Message::PhoneChanged));
         }
+        if !private() {
+            subs.push(crate::launcher_progress::subscription().map(Message::LauncherProgress));
+            subs.push(phone::calls().map(Message::PhoneCall));
+        }
         if self.weather_wanted() {
             // Alerts want rain seen coming: a quarter's forecast, every quarter.
             let minutes = if self.prefs.weather_alerts { 15 } else { 30 };
@@ -8311,6 +8458,99 @@ impl cosmic::Application for App {
                             })))
                             .into();
                         put(place(bell, text, Some(Solo::Card(Section::Notifications))));
+                    }
+                }
+                PanelItem::Island if self.prefs.hidden_on_panel(Section::Island) => {}
+                PanelItem::Island => {
+                    let truncate = |s: &str, max: usize| -> String {
+                        let mut chars = s.chars();
+                        let head: String = chars.by_ref().take(max).collect();
+                        if chars.next().is_some() { format!("{head}…") } else { head }
+                    };
+                    let solo = Some(Solo::Card(Section::Island));
+                    let with_label = |glyph: Element<'static, Message>, label: String| -> Element<'static, Message> {
+                        if horizontal {
+                            widget::Row::new()
+                                .spacing(4)
+                                .align_y(Alignment::Center)
+                                .push(glyph)
+                                .push(applet.text(label))
+                                .into()
+                        } else {
+                            glyph
+                        }
+                    };
+                    if let Some(call) = &self.phone_call {
+                        let caller = if call.caller.is_empty() { T.section_phone } else { call.caller.as_str() };
+                        let label = if call.talking {
+                            format!("{} · {}", truncate(caller, 16), pomodoro::clock(call.since.elapsed()))
+                        } else {
+                            truncate(caller, 20)
+                        };
+                        let tip_text = if call.talking {
+                            format!("{caller} · {}", pomodoro::clock(call.since.elapsed()))
+                        } else {
+                            caller.to_string()
+                        };
+                        let shown = with_label(icon("call-start-symbolic", Shade::Plain), label);
+                        put(place(shown, tip_text, solo));
+                    } else if let Some(m) = &self.media {
+                        let name = if m.playing { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" };
+                        let tip_text = if m.artist.is_empty() { m.title.clone() } else { format!("{} · {}", m.title, m.artist) };
+                        let shown = with_label(icon(name, Shade::Plain), truncate(&m.title, 22));
+                        put(place(shown, tip_text, solo));
+                    } else if let Some(entry) = self.app_progress.first() {
+                        let pct = (entry.progress * 100.0).round();
+                        let label = format!("{} · {pct:.0}%", truncate(&entry.name, 14));
+                        let tip_text = format!("{} · {pct:.0}%", entry.name);
+                        let shown = with_label(icon("folder-download-symbolic", Shade::Plain), label);
+                        put(place(shown, tip_text, solo));
+                    } else if let Some((ends, _, name)) = self.timers.iter().min_by_key(|(e, _, _)| *e) {
+                        let left = pomodoro::clock(ends.saturating_duration_since(Instant::now()));
+                        let label = if name.is_empty() { left.clone() } else { format!("{} · {left}", truncate(name, 14)) };
+                        let tip_text = if name.is_empty() { left } else { format!("{name} · {left}") };
+                        let shown = with_label(icon("alarm-symbolic", Shade::Plain), label);
+                        put(place(shown, tip_text, solo));
+                    } else if let Some((since, _)) = &self.recording
+                        && self.prefs.panel_show(PanelItem::Recording) == PanelShow::Never
+                    {
+                        let time = pomodoro::clock(since.elapsed());
+                        let shown = with_label(icon("media-record-symbolic", Shade::Alert), time.clone());
+                        put(place(shown, format!("{} · {time}", T.screen_recording), solo));
+                    } else if self.pomodoro.started() && self.prefs.panel_show(PanelItem::Pomodoro) == PanelShow::Never {
+                        let left = pomodoro::clock(self.pomodoro.remaining(Instant::now()));
+                        let shown = with_label(icon("alarm-symbolic", Shade::Plain), left.clone());
+                        put(place(shown, format!("{} · {left}", self.phase_name()), solo));
+                    } else if let Some((event, minutes)) = self.next_meeting()
+                        && self.prefs.panel_show(PanelItem::Meeting) == PanelShow::Never
+                    {
+                        let label = calendar::meeting_label(&event, minutes, T.now);
+                        let shown = with_label(status_icon(named("x-office-calendar-symbolic"), size, Shade::Plain), label);
+                        put(place(shown, format!("{} · {}", event.summary, meeting_details(&event)), solo));
+                    } else if self.inhibit.is_some()
+                        && let Some((until, _)) = &self.awake_until
+                        && self.prefs.tile_show(Tile::KeepAwake) == PanelShow::Never
+                    {
+                        let label = format!("→ {}", i18n::clock(until.time()));
+                        let shown = with_label(status_icon(icons::keep_awake(), size, Shade::Plain), label.clone());
+                        put(place(shown, format!("{} · {label}", T.keep_awake), solo));
+                    } else if let Some(alert) = self.island_weather_alert() {
+                        let (summary, body) = alert.text();
+                        let shown = with_label(status_icon(named(alert.icon()), size, Shade::Plain), truncate(&summary, 18));
+                        put(place(shown, format!("{summary} · {body}"), solo));
+                    } else if let Some((b, charging_flash)) = self.island_battery_live() {
+                        let handle = icons::battery(b.percent, b.charging, self.charge_limited());
+                        let shade = if charging_flash { Shade::Plain } else { Shade::Alert };
+                        let label = format!("{:.0}%", b.percent);
+                        let tip_label = if charging_flash { T.charging_rate } else { T.low_battery };
+                        let shown = with_label(status_icon(handle, size, shade), label.clone());
+                        put(place(shown, format!("{tip_label} · {label}"), solo));
+                    } else if !self.camera.is_empty() && self.prefs.panel_show(PanelItem::Camera) == PanelShow::Never {
+                        put(place(icon("camera-web-symbolic", Shade::Plain), i18n::using("filming", &self.camera), solo));
+                    } else if !self.audio.recording.is_empty() && self.prefs.panel_show(PanelItem::Microphone) == PanelShow::Never {
+                        put(place(icon("audio-input-microphone-symbolic", Shade::Plain), i18n::using("recording", &self.audio.recording), solo));
+                    } else if always {
+                        put(place(idle("media-playback-start-symbolic"), T.section_island.to_string(), solo));
                     }
                 }
                 PanelItem::Meeting if self.prefs.hidden_on_panel(Section::Calendar) => {}
@@ -8828,6 +9068,22 @@ mod tests {
         let id = app.popup.unwrap();
         let _ = app.update(Message::LayerUnfocused(id));
         assert!(app.popup.is_none() || app.closing.is_some());
+    }
+
+    #[test]
+    fn open_refresh_ignores_stale_popup_id() {
+        let (mut app, _) = App::init(app::Core::default(), Flags::Standalone);
+        let stale = window::Id::unique();
+        // Closed popup: ignored without touching read_on_open.
+        let _ = app.update(Message::OpenRefresh(stale));
+        assert!(app.read_on_open.is_none());
+        // Toggle opens immediately without waiting for OpenRefresh.
+        let _ = app.update(Message::Toggle);
+        assert!(app.popup.is_some());
+        assert!(app.read_on_open.is_none());
+        // Stale id while another popup is open: still ignored.
+        let _ = app.update(Message::OpenRefresh(stale));
+        assert!(app.read_on_open.is_none());
     }
 
     #[test]

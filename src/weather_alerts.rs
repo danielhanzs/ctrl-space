@@ -43,6 +43,14 @@ impl Alert {
         let body = if self.kind == Kind::Ice { format!("{clock} · {:.0}°", self.temperature.round() + 0.0) } else { clock };
         (summary.to_string(), body)
     }
+
+    pub fn icon(&self) -> &'static str {
+        match self.kind {
+            Kind::Rain => "weather-showers-symbolic",
+            Kind::Snow | Kind::Ice => "weather-snow-symbolic",
+            Kind::Hail => "weather-storm-symbolic",
+        }
+    }
 }
 
 fn snowy(code: u64) -> bool {
@@ -86,6 +94,11 @@ fn ahead(w: &Weather) -> Vec<Alert> {
         }
     }
     found
+}
+
+/// The soonest weather alert ahead, for live display in the Dynamic Island.
+pub fn upcoming(w: &Weather) -> Option<Alert> {
+    ahead(w).into_iter().next()
 }
 
 /// The alerts not yet given. `alerted`: the kinds given whose spell goes on;
@@ -211,5 +224,14 @@ mod tests {
         // Snow is snow.
         let snow = weather(&[(3, 0.0), (73, 0.3)], &[(73, -2.0, 1.0)]);
         assert_eq!(new(&snow, &mut Vec::new()).iter().map(|a| a.kind).collect::<Vec<_>>(), [Kind::Snow]);
+    }
+
+    #[test]
+    fn upcoming_returns_soonest_alert_or_none() {
+        assert!(upcoming(&weather(&[(3, 0.0); 5], &[])).is_none());
+        let wet = weather(&[(3, 0.0), (61, 0.3)], &[]);
+        let alert = upcoming(&wet).expect("rain ahead");
+        assert_eq!(alert.kind, Kind::Rain);
+        assert_eq!(alert.icon(), "weather-showers-symbolic");
     }
 }

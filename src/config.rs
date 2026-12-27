@@ -291,6 +291,7 @@ pub enum PanelShow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PanelItem {
     Notifications,
+    Island,
     Meeting,
     Camera,
     Microphone,
@@ -315,7 +316,7 @@ impl PanelItem {
     pub fn group(self, steady_tiles: bool) -> u8 {
         use PanelItem::*;
         match self {
-            Notifications | Meeting | Camera | Microphone | Recording | Pomodoro | Vpn | Bluetooth => 0,
+            Notifications | Island | Meeting | Camera | Microphone | Recording | Pomodoro | Vpn | Bluetooth => 0,
             Tiles => u8::from(steady_tiles),
             Network | Speed | Volume | Battery => 1,
             Usage | Weather | Clock => 2,
@@ -328,7 +329,7 @@ impl PanelItem {
     /// them is always there (`Prefs::steady_tiles`).
     pub fn default_order(steady_tiles: bool) -> Vec<PanelItem> {
         use PanelItem::*;
-        let mut order = vec![Notifications, Meeting, Camera, Microphone, Recording, Pomodoro, Vpn, Bluetooth, Network, Speed, Volume, Battery, Usage, Weather, Clock];
+        let mut order = vec![Notifications, Island, Meeting, Camera, Microphone, Recording, Pomodoro, Vpn, Bluetooth, Network, Speed, Volume, Battery, Usage, Weather, Clock];
         let before = if steady_tiles { Battery } else { Network };
         let at = order.iter().position(|i| *i == before).unwrap_or(order.len());
         order.insert(at, Tiles);
@@ -339,7 +340,7 @@ impl PanelItem {
     /// when there's nothing to it. The others are there or not.
     pub fn comes_and_goes(self) -> bool {
         use PanelItem::*;
-        matches!(self, Notifications | Meeting | Camera | Microphone | Recording | Pomodoro | Vpn | Bluetooth | Usage)
+        matches!(self, Notifications | Island | Meeting | Camera | Microphone | Recording | Pomodoro | Vpn | Bluetooth | Usage)
     }
 }
 
@@ -531,6 +532,7 @@ impl Section {
         matches!(
             self,
             Section::Notifications
+                | Section::Island
                 | Section::Calendar
                 | Section::Controls
                 | Section::System
@@ -2200,7 +2202,8 @@ mod tests {
         // None set: the default, the tiles' icons before the network's.
         let default = prefs.panel_order();
         assert_eq!(default, PanelItem::default_order(false));
-        assert_eq!(default.len(), 16);
+        assert_eq!(default.len(), 17);
+        assert_eq!(default[1], Island);
         assert_eq!(default.iter().position(|i| *i == Tiles).map(|at| default[at + 1]), Some(Network));
         prefs.panel_icons = PanelIcons::All;
         let all = prefs.panel_order();
@@ -2209,11 +2212,12 @@ mod tests {
         // order, each of the rest goes after what the default has before it.
         prefs.panel_order = vec![Clock, Volume, Clock];
         let order = prefs.panel_order();
-        assert_eq!(order.len(), 16);
+        assert_eq!(order.len(), 17);
         assert_eq!(order.iter().filter(|i| **i == Clock).count(), 1);
         assert!(order.iter().position(|i| *i == Clock) < order.iter().position(|i| *i == Volume));
         assert_eq!(order.iter().position(|i| *i == Volume).map(|at| order[at + 1]), Some(Tiles));
         assert_eq!(order[0], Notifications);
+        assert_eq!(order[1], Island);
     }
 
     #[test]

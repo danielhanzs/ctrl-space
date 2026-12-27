@@ -1,5 +1,43 @@
 # Changelog
 
+## 2.5.2 — 2026-12-27
+
+- **Dynamic Island on the panel & expanded live activities.**
+  - Added **Dynamic island** as its own panel item in *Show on the panel*
+    (*Off / When active / Always*, right-click opens its solo popup) and marked
+    it as having panel info.
+  - Expanded both the card and panel pill with live app download & file-copy
+    progress (`com.canonical.Unity.LauncherEntry`), KDE Connect incoming and
+    active phone calls, active screen recording, running countdown timers,
+    timed Keep Awake, upcoming weather alerts, and charging/low-battery live
+    strips.
+- **Settings & usability improvements.**
+  - Added a search filter to *Show on the panel*.
+  - Added a **Desktop only** badge and subtle dimming in the *Popup → Cards*
+    preview when a card is pinned to the desktop and hidden from the popup.
+  - Fixed `Source::Media` refresh gaps (fetching cover art when opened within
+    the `REREAD` window and refreshing immediately when Dynamic island is
+    enabled or unhidden from the popup).
+- **Faster open latency & 60 fps polish.**
+  - Fast-pathed `--toggle` before tracing initialization for snappier
+    `Ctrl+Space` response.
+  - Prioritized Wayland popup/layer-surface creation on frame 0 and deferred
+    `OpenRefresh` (disk freshness checks and D-Bus/subprocess refreshes) by
+    75 ms so the opening frames render immediately from warm cached state.
+  - Synced 60 fps entrance animations to `WindowOpened`, trimmed Side-layout
+    entrance wait (`0.15 s → 0.06 s`), and added a 30 s cache for fullscreen
+    panel config reads.
+  - Throttled `LauncherEntry` D-Bus updates (≥ 1% delta or ≥ 100 ms), cached
+    file-based notification icon handles, wrapped `equalizer()` in `sky::Kept`,
+    and rate-limited coarse entrance `BlurSurface` IPC (~30 Hz).
+- **Security hardening.**
+  - Rejected non-finite (`NaN`/`Infinity`) progress values, stripped control
+    characters, and bounded string lengths for `LauncherEntry` and KDE Connect
+    telephony signals.
+  - Scoped KDE Connect call watching to `path_namespace("/modules/kdeconnect")`.
+  - Hardened `host::open_path()` against control characters, `..` traversal
+    components, and option injection (`--`).
+
 ## 2.5.1 — 2026-12-23
 
 - **Performance, 60 fps & lower resource usage.**

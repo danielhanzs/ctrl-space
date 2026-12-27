@@ -670,3 +670,5 @@ corner-bottom-right = Bottom right
 standalone-unsupported = This desktop does not support layer-shell, which standalone Ctrl Space requires.
 edit-widgets = Edit widgets
 quit = Quit
+panel-filter = Filter panel items…
+island-panel-hint = Live media, timers, recordings, meetings, and privacy indicators.

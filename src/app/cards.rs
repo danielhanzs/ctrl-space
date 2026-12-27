@@ -288,6 +288,33 @@ impl App {
     pub(super) fn island(&self) -> Option<(Element<'_, Message>, Look)> {
         let mut column = widget::Column::new().spacing(8);
         let mut any = false;
+        if let Some(call) = &self.phone_call {
+            any = true;
+            let caller = if call.caller.is_empty() { T.section_phone } else { call.caller.as_str() };
+            let label = if call.talking {
+                format!("{caller} · {}", pomodoro::clock(call.since.elapsed()))
+            } else {
+                caller.to_string()
+            };
+            column = column.push(
+                widget::Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(privacy_dot(Color::from_rgb(0.2, 0.85, 0.35)))
+                    .push(icon::icon(icons::named("call-start-symbolic")).size(16))
+                    .push(
+                        container(text::body(label).wrapping(iced::widget::text::Wrapping::None))
+                            .width(Length::Fill)
+                            .clip(true),
+                    )
+                    .push(
+                        button::icon(icons::named("window-close-symbolic"))
+                            .class(style::card_button())
+                            .padding(4)
+                            .on_press(Message::DismissCall),
+                    ),
+            );
+        }
         if let Some(media) = &self.media {
             any = true;
             let art: Element<'_, Message> = match &media.art {
@@ -363,6 +390,22 @@ impl App {
                 column = column.push(player);
             }
         }
+        for entry in &self.app_progress {
+            any = true;
+            column = column.push(
+                widget::Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::icon(icons::named("folder-download-symbolic")).size(16))
+                    .push(
+                        container(text::body(entry.name.as_str()).wrapping(iced::widget::text::Wrapping::None))
+                            .max_width(120.0)
+                            .clip(true),
+                    )
+                    .push(widget::determinate_linear(entry.progress).width(Length::Fill))
+                    .push(text::caption(format!("{:.0}%", entry.progress * 100.0))),
+            );
+        }
         if let Some(meeting) = self.meeting() {
             any = true;
             let when = meeting.start.map(i18n::clock).unwrap_or_default();
@@ -410,6 +453,96 @@ impl App {
                         .width(Length::Fill),
                     )
                     .push(self.pomodoro_controls()),
+            );
+        }
+        if let Some((since, _)) = &self.recording {
+            any = true;
+            column = column.push(
+                widget::Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(privacy_dot(Color::from_rgb(0.95, 0.25, 0.25)))
+                    .push(
+                        text::body(format!("{} · {}", T.screen_recording, pomodoro::clock(since.elapsed())))
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        button::icon(icons::named("media-playback-stop-symbolic"))
+                            .class(style::card_button())
+                            .padding(6)
+                            .on_press(Message::TileClick(Tile::Record)),
+                    ),
+            );
+        }
+        let now = Instant::now();
+        for (ends, length, name) in &self.timers {
+            any = true;
+            let left = ends.saturating_duration_since(now);
+            column = column.push(
+                widget::Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::icon(icons::named("alarm-symbolic")).size(16))
+                    .push(text::body(pomodoro::clock(left)))
+                    .push_maybe((!name.is_empty()).then(|| {
+                        container(text::body(name.clone()).wrapping(iced::widget::text::Wrapping::None))
+                            .max_width(110.0)
+                            .clip(true)
+                    }))
+                    .push(widget::determinate_linear(1.0 - left.as_secs_f32() / length.as_secs_f32().max(1.0)).width(Length::Fill))
+                    .push(button::icon(icons::named("window-close-symbolic")).class(style::card_button()).padding(4).on_press(Message::StopTimer(*ends))),
+            );
+        }
+        if self.inhibit.is_some()
+            && let Some((until, _)) = &self.awake_until
+        {
+            any = true;
+            column = column.push(
+                widget::Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::icon(icons::keep_awake()).size(16))
+                    .push(
+                        text::body(format!("{} · → {}", T.keep_awake, i18n::clock(until.time())))
+                            .width(Length::Fill),
+                    )
+                    .push(
+                        button::icon(icons::named("window-close-symbolic"))
+                            .class(style::card_button())
+                            .padding(4)
+                            .on_press(Message::TileClick(Tile::KeepAwake)),
+                    ),
+            );
+        }
+        if let Some(alert) = self.island_weather_alert() {
+            any = true;
+            let (summary, body) = alert.text();
+            column = column.push(
+                widget::Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::icon(icons::named(alert.icon())).size(16))
+                    .push(
+                        container(text::body(format!("{summary} · {body}")).wrapping(iced::widget::text::Wrapping::None))
+                            .width(Length::Fill)
+                            .clip(true),
+                    ),
+            );
+        }
+        if let Some((b, charging_flash)) = self.island_battery_live() {
+            any = true;
+            let title = if charging_flash { T.charging_rate } else { T.low_battery };
+            let left = b.left.map_or(String::new(), |d| format!(" ({})", hours_minutes(d)));
+            column = column.push(
+                widget::Row::new()
+                    .spacing(8)
+                    .align_y(Alignment::Center)
+                    .push(icon::icon(icons::battery(b.percent, b.charging, self.charge_limited())).size(16))
+                    .push(
+                        container(text::body(format!("{title} · {:.0}%{left}", b.percent)).wrapping(iced::widget::text::Wrapping::None))
+                            .width(Length::Fill)
+                            .clip(true),
+                    ),
             );
         }
         // A dot in the colors phones use: green camera, yellow microphone.
@@ -3127,6 +3260,7 @@ fn track(
 /// Four bars bouncing at time `t`, in the accent: something is playing.
 /// Drawn in a fixed-size canvas so bar heights never trigger relayout.
 fn equalizer(t: f32) -> Element<'static, Message> {
+    #[derive(Clone, PartialEq)]
     struct Eq(f32);
     impl<M> iced::widget::canvas::Program<M, cosmic::Theme, iced::Renderer> for Eq {
         type State = ();
@@ -3155,7 +3289,7 @@ fn equalizer(t: f32) -> Element<'static, Message> {
             vec![frame.into_geometry()]
         }
     }
-    iced::widget::canvas(Eq(t))
+    iced::widget::canvas(sky::Kept(Eq(t)))
         .width(Length::Fixed(18.0))
         .height(Length::Fixed(12.0))
         .into()
@@ -3177,11 +3311,27 @@ fn cached_timezone(zone: &str) -> Option<jiff::tz::TimeZone> {
     resolved
 }
 
+fn cached_file_image(path: &str) -> iced::widget::image::Handle {
+    use std::{collections::HashMap, sync::{LazyLock, Mutex}};
+    static HANDLES: LazyLock<Mutex<HashMap<String, iced::widget::image::Handle>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut map = HANDLES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(handle) = map.get(path) {
+        return handle.clone();
+    }
+    if map.len() >= 128 {
+        map.clear();
+    }
+    let handle = iced::widget::image::Handle::from_path(path);
+    map.insert(path.to_string(), handle.clone());
+    handle
+}
+
 /// A notification's icon: its app's, or the file it came with. None
 /// without: COSMIC shows no stand-in.
 fn notification_icon(n: &Notification, size: u16) -> Option<Element<'_, Message>> {
     Some(if n.icon.starts_with('/') {
-        widget::image(n.icon.as_str()).width(size).height(size).into()
+        widget::image(cached_file_image(n.icon.as_str())).width(size).height(size).into()
     } else if n.icon.is_empty() {
         return None;
     } else {

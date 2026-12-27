@@ -669,6 +669,8 @@ strings!(
     cards_focus,
     cards_all,
     cards_filter,
+    panel_filter,
+    island_panel_hint,
     desktop,
     desktop_stacks,
     desktop_needs_native,

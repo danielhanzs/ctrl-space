@@ -88,13 +88,23 @@ pub fn open_url(raw: &str) -> bool {
     true
 }
 
-/// Opens an absolute filesystem path with the desktop's default handler.
-pub fn open_path(path: &str) -> bool {
-    if !path.starts_with('/') || path.contains('\0') {
-        tracing::warn!("refused to open non-absolute path");
+/// Validates that `path` is an absolute path without control chars or `..` segments.
+pub fn safe_local_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
-    spawn("xdg-open", &[path]);
+    !std::path::Path::new(path)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+/// Opens an absolute filesystem path with the desktop's default handler.
+pub fn open_path(path: &str) -> bool {
+    if !safe_local_path(path) {
+        tracing::warn!("refused to open unsafe local path");
+        return false;
+    }
+    spawn("xdg-open", &["--", path]);
     true
 }
 
@@ -143,6 +153,16 @@ mod tests {
         assert_eq!(safe_web_url("javascript:alert(1)"), None);
         assert_eq!(safe_web_url("ssh://host"), None);
         assert_eq!(safe_web_url("https://example.com/\nfoo"), None);
+    }
+
+    #[test]
+    fn safe_local_path_rejects_traversal_and_control_chars() {
+        assert!(safe_local_path("/home/user/Videos/clip.mp4"));
+        assert!(!safe_local_path("relative/file.mp4"));
+        assert!(!safe_local_path("/home/user/../etc/passwd"));
+        assert!(!safe_local_path("/home/user/file\0.mp4"));
+        assert!(!safe_local_path("/home/user/file\n.mp4"));
+        assert!(!safe_local_path("/home/user/file\x7f.mp4"));
     }
 
     #[test]

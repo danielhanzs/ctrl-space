@@ -291,6 +291,7 @@ pub enum Message {
     CardFilter(String),
     DesktopCardCategory(CardCategory),
     DesktopCardFilter(String),
+    PanelFilter(String),
     /// What's typed in the header's search field; a setting found picked,
     /// by its place in `INDEX`.
     Search(String),
@@ -452,6 +453,7 @@ pub struct Settings {
     card_filter: String,
     desktop_card_category: CardCategory,
     desktop_card_filter: String,
+    panel_filter: String,
     /// What was copied last, and when: its button shows a check mark.
     copied: Option<(String, std::time::Instant)>,
     /// Whether Ctrl+Space is bound to toggle Ctrl Space (on by default).
@@ -1510,6 +1512,8 @@ impl Settings {
     /// set by itself.
     fn panel_shown(&self) -> Element<'_, Message> {
         let p = &self.prefs;
+        let query = self.panel_filter.as_str();
+        let searching = !query.trim().is_empty();
         // When each thing shows (`Prefs::panel_show`). One that comes and
         // goes: never, while there's something to it, or always; the others
         // are there or not.
@@ -1548,56 +1552,99 @@ impl Settings {
             let (glyph, name) = panel_item_label(item);
             settings::item::builder(name).icon(icon::icon(glyph).size(20))
         };
+        let matches = |item: PanelItem, hint: &str| {
+            panel_row_matches(query, panel_item_label(item).1, hint)
+        };
+        let filter = widget::search_input(T.panel_filter, self.panel_filter.as_str())
+            .width(Length::Fill)
+            .on_input(Message::PanelFilter)
+            .on_clear(Message::PanelFilter(String::new()));
         // One list: the panel's own things, then the tiles' icons (the
         // controls' card's first, as they stand there, then the others; not
         // the ones the panel has a sign for anyway).
-        let shown_section = settings::section()
-                .add(row(PanelItem::Notifications).control(shown(PanelItem::Notifications)))
-                .add(row(PanelItem::Meeting).description(T.next_meeting_hint).control(carded(PanelItem::Meeting, Section::Calendar)))
-                .add_maybe(p.meeting_panel.then(|| {
-                    settings::item(
-                        T.meeting_ahead,
-                        pick(vec![(5u8, "5 min"), (10, "10 min"), (15, "15 min")], p.meeting_ahead, |p, v| p.meeting_ahead = v),
-                    )
-                }))
-                .add(row(PanelItem::Camera).control(shown(PanelItem::Camera)))
-                .add(row(PanelItem::Microphone).control(shown(PanelItem::Microphone)))
-                .add(row(PanelItem::Recording).control(shown(PanelItem::Recording)))
-                .add(row(PanelItem::Pomodoro).description(T.pomodoro_panel_hint).control(shown(PanelItem::Pomodoro)))
-                .add(row(PanelItem::Vpn).control(shown(PanelItem::Vpn)))
-                .add(row(PanelItem::Bluetooth).control(shown(PanelItem::Bluetooth)))
-                .add(
-                    settings::item::builder(T.headphones_battery)
-                        .description(T.headphones_battery_hint)
-                        .control(switch(p.bt_battery_panel, |p, on| p.bt_battery_panel = on)),
-                )
-                .add(row(PanelItem::Network).control(shown(PanelItem::Network)))
-                .add(row(PanelItem::Speed).control(shown(PanelItem::Speed)))
-                .add(row(PanelItem::Volume).control(shown(PanelItem::Volume)))
-                .add(row(PanelItem::Battery).control(shown(PanelItem::Battery)))
-                .add(settings::item(T.battery_time_panel, switch(p.battery_time_panel, |p, on| p.battery_time_panel = on)))
-                .add(row(PanelItem::Usage).description(T.usage_panel_hint).control(carded(PanelItem::Usage, Section::Usage)))
-                .add(row(PanelItem::Weather).description(T.weather_panel_hint).control(carded(PanelItem::Weather, Section::Weather)));
+        let mut any = false;
+        let mut shown_section = settings::section();
+        macro_rules! push_item {
+            ($item:expr, $desc:expr, $control:expr) => {
+                let desc: Option<&'static str> = $desc;
+                if matches($item, desc.unwrap_or("")) {
+                    any = true;
+                    let builder = row($item);
+                    let builder = if let Some(d) = desc { builder.description(d) } else { builder };
+                    shown_section = shown_section.add(builder.control($control));
+                }
+            };
+        }
+        push_item!(PanelItem::Notifications, None, shown(PanelItem::Notifications));
+        push_item!(PanelItem::Island, Some(T.island_panel_hint), shown(PanelItem::Island));
+        let meeting_match = matches(PanelItem::Meeting, T.next_meeting_hint);
+        push_item!(PanelItem::Meeting, Some(T.next_meeting_hint), carded(PanelItem::Meeting, Section::Calendar));
+        if p.meeting_panel && (meeting_match || panel_row_matches(query, T.meeting_ahead, "")) {
+            any = true;
+            shown_section = shown_section.add(settings::item(
+                T.meeting_ahead,
+                pick(vec![(5u8, "5 min"), (10, "10 min"), (15, "15 min")], p.meeting_ahead, |p, v| p.meeting_ahead = v),
+            ));
+        }
+        push_item!(PanelItem::Camera, None, shown(PanelItem::Camera));
+        push_item!(PanelItem::Microphone, None, shown(PanelItem::Microphone));
+        push_item!(PanelItem::Recording, None, shown(PanelItem::Recording));
+        push_item!(PanelItem::Pomodoro, Some(T.pomodoro_panel_hint), shown(PanelItem::Pomodoro));
+        push_item!(PanelItem::Vpn, None, shown(PanelItem::Vpn));
+        let bt_match = matches(PanelItem::Bluetooth, "");
+        push_item!(PanelItem::Bluetooth, None, shown(PanelItem::Bluetooth));
+        if bt_match || panel_row_matches(query, T.headphones_battery, T.headphones_battery_hint) {
+            any = true;
+            shown_section = shown_section.add(
+                settings::item::builder(T.headphones_battery)
+                    .description(T.headphones_battery_hint)
+                    .control(switch(p.bt_battery_panel, |p, on| p.bt_battery_panel = on)),
+            );
+        }
+        push_item!(PanelItem::Network, None, shown(PanelItem::Network));
+        push_item!(PanelItem::Speed, None, shown(PanelItem::Speed));
+        push_item!(PanelItem::Volume, None, shown(PanelItem::Volume));
+        let bat_match = matches(PanelItem::Battery, "");
+        push_item!(PanelItem::Battery, None, shown(PanelItem::Battery));
+        if bat_match || panel_row_matches(query, T.battery_time_panel, "") {
+            any = true;
+            shown_section = shown_section.add(settings::item(T.battery_time_panel, switch(p.battery_time_panel, |p, on| p.battery_time_panel = on)));
+        }
+        push_item!(PanelItem::Usage, Some(T.usage_panel_hint), carded(PanelItem::Usage, Section::Usage));
+        push_item!(PanelItem::Weather, Some(T.weather_panel_hint), carded(PanelItem::Weather, Section::Weather));
         let tiles = p.tiles.iter().copied().chain(self.hidden_tiles()).filter(|t| !t.has_status_icon());
-        let shown_section = tiles
-            .fold(shown_section, |section, tile| {
-                let now = p.tile_show(tile);
-                // One that only does something is never on: there or not.
-                let control: Element<'static, Message> = if tile.is_shortcut() {
-                    widget::toggler(now != PanelShow::Never)
-                        .on_toggle(move |on| set(move |p| p.set_tile_show(tile, if on { PanelShow::Always } else { PanelShow::Never })))
-                        .into()
-                } else {
-                    show_pick(now, move |p, show| p.set_tile_show(tile, show))
-                };
-                section.add(settings::item::builder(self.tile_name(tile)).icon(icon::icon(self.tile_icon(tile)).size(20)).control(control))
-            })
-            .add_maybe((!p.desktop_stacks.is_empty()).then(|| {
+        let mut shown_section = tiles.fold(shown_section, |section, tile| {
+            let name = self.tile_name(tile);
+            if !panel_row_matches(query, &name, "") {
+                return section;
+            }
+            any = true;
+            let now = p.tile_show(tile);
+            // One that only does something is never on: there or not.
+            let control: Element<'static, Message> = if tile.is_shortcut() {
+                widget::toggler(now != PanelShow::Never)
+                    .on_toggle(move |on| set(move |p| p.set_tile_show(tile, if on { PanelShow::Always } else { PanelShow::Never })))
+                    .into()
+            } else {
+                show_pick(now, move |p, show| p.set_tile_show(tile, show))
+            };
+            section.add(settings::item::builder(name).icon(icon::icon(self.tile_icon(tile)).size(20)).control(control))
+        });
+        if !p.desktop_stacks.is_empty() && panel_row_matches(query, T.desktop_hide_panel_info, T.desktop_hide_panel_info_hint) {
+            any = true;
+            shown_section = shown_section.add(
                 settings::item::builder(T.desktop_hide_panel_info)
                     .description(T.desktop_hide_panel_info_hint)
-                    .control(switch(p.desktop_hide_panel_info, |p, on| p.set_desktop_hide_panel_info(on)))
-            }));
-        shown_section.into()
+                    .control(switch(p.desktop_hide_panel_info, |p, on| p.set_desktop_hide_panel_info(on))),
+            );
+        }
+        let mut col = widget::Column::new().spacing(12).push(filter);
+        if any || !searching {
+            col = col.push(shown_section);
+        } else {
+            col = col.push(text::caption(T.no_matches));
+        }
+        col.into()
     }
 
     /// How to open the popup from the keyboard: COSMIC's custom shortcuts run a command.
@@ -1653,6 +1700,9 @@ impl Settings {
                 continue;
             }
             match item {
+                PanelItem::Island if !p.hidden_on_panel(Section::Island) => {
+                    put(with_text(named("media-playback-start-symbolic"), "Slow Morning".into()));
+                }
                 PanelItem::Meeting if !p.hidden_on_panel(Section::Calendar) => {
                     put(with_text(named("x-office-calendar-symbolic"), format!("{} · 5 min", T.meeting_sample)));
                 }
@@ -1941,7 +1991,17 @@ impl Settings {
             ),
             None => widget::container(label).padding([6, 8]).width(Length::Fill).into(),
         };
+        let desktop_only = self.prefs.hidden_in_popup(section);
         let mut head = widget::Row::new().spacing(2).align_y(Alignment::Center).push(grip).push(name);
+        if desktop_only {
+            let badge = widget::container(text::caption(T.desktop_only))
+                .padding([0, 6])
+                .class(cosmic::theme::Container::custom(|theme| {
+                    let on: iced::Color = theme.cosmic().primary(theme.transparent).on.into();
+                    iced::widget::container::Style { text_color: Some(on.scale_alpha(0.6)), ..Default::default() }
+                }));
+            head = head.push(tip(badge, T.desktop_only_hint, widget::tooltip::Position::Top));
+        }
         // The status line holds the button back to here: always shown.
         if section != Section::Status {
             head = head.push(tip(
@@ -1952,7 +2012,7 @@ impl Settings {
         } else {
             head = head.push(always_shown());
         }
-        card_frame(head, Length::Fill, islands, if faded { 0.5 } else { 1.0 }, false)
+        card_frame(head, Length::Fill, islands, if faded { 0.5 } else if desktop_only { 0.7 } else { 1.0 }, false)
     }
 
     /// A card being moved: as in its place, raised, nothing on it to press.
@@ -3172,6 +3232,7 @@ impl Application for Settings {
             card_filter: String::new(),
             desktop_card_category: CardCategory::Everyday,
             desktop_card_filter: String::new(),
+            panel_filter: String::new(),
             copied: None,
             ctrl_space: !crate::config::previewing() && crate::shortcut::ctrl_space_enabled(),
             shortcut_failed: false,
@@ -3548,6 +3609,7 @@ impl Application for Settings {
                 self.desktop_card_filter.clear();
             }
             Message::DesktopCardFilter(text) => self.desktop_card_filter = text,
+            Message::PanelFilter(text) => self.panel_filter = text,
             Message::Search(text) => {
                 self.found = find(&text, &INDEX);
                 self.search = text;
@@ -4139,6 +4201,7 @@ static INDEX: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::new(|| {
         // ---- Panel
         (T.clock, None, Page::Panel, None),
         (T.show_on_panel, None, Page::Panel, Some(Sub::PanelShown)),
+        (T.section_island, Some(T.island_panel_hint), Page::Panel, Some(Sub::PanelShown)),
         (T.weather, Some(T.weather_panel_hint), Page::Panel, Some(Sub::PanelShown)),
         (T.pomodoro, Some(T.pomodoro_panel_hint), Page::Panel, Some(Sub::PanelShown)),
         (T.headphones_battery, Some(T.headphones_battery_hint), Page::Panel, Some(Sub::PanelShown)),
@@ -4696,11 +4759,21 @@ fn go_next<'a>(title: &'a str, description: Option<String>, icon_name: &'static 
     widget::list::button(item.control(icon::icon(crate::icons::named("go-next-symbolic")).size(16))).on_press(Message::Sub(Some(sub)))
 }
 
+fn panel_row_matches(query: &str, name: &str, hint: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    let hay = format!("{} {}", name.to_lowercase(), hint.to_lowercase());
+    q.split_whitespace().all(|word| hay.contains(word))
+}
+
 /// One of the panel's things: its sign and its name.
 fn panel_item_label(item: PanelItem) -> (icon::Handle, &'static str) {
     let named = |name: &'static str| crate::icons::named(name);
     match item {
         PanelItem::Notifications => (named("notification-new-symbolic"), T.notifications),
+        PanelItem::Island => (named("media-playback-start-symbolic"), T.section_island),
         PanelItem::Meeting => (named("x-office-calendar-symbolic"), T.next_meeting),
         PanelItem::Camera => (named("camera-web-symbolic"), T.camera),
         PanelItem::Microphone => (named("audio-input-microphone-symbolic"), T.mic),
@@ -5449,6 +5522,16 @@ mod tests {
         assert!(has(T.desktop, Page::Desktop, None));
         assert!(has(T.desktop_editor, Page::Desktop, None));
         assert!(has(T.desktop_hide_panel_info, Page::Panel, Some(Sub::PanelShown)));
+        assert!(has(T.section_island, Page::Panel, Some(Sub::PanelShown)));
+    }
+
+    #[test]
+    fn panel_row_matches_filters_label_and_hint() {
+        assert!(panel_row_matches("", "Dynamic island", "Live media, timers"));
+        assert!(panel_row_matches("   ", "Notifications", ""));
+        assert!(panel_row_matches("dyn isl", "Dynamic island", "Live media"));
+        assert!(panel_row_matches("TIMERS", "Dynamic island", "Live media, timers"));
+        assert!(!panel_row_matches("weather", "Dynamic island", "Live media, timers"));
     }
 
     #[test]

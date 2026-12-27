@@ -120,6 +120,59 @@ pub async fn dismiss(path: String) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallEvent {
+    Ringing { caller: String },
+    Talking { caller: String },
+    Ended,
+}
+
+pub fn parse_call(event: &str, number: &str, contact: &str) -> CallEvent {
+    let raw = if !contact.trim().is_empty() { contact } else { number };
+    let caller: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(80)
+        .collect();
+    match event {
+        "ringing" => CallEvent::Ringing { caller },
+        "talking" => CallEvent::Talking { caller },
+        _ => CallEvent::Ended,
+    }
+}
+
+/// Watches KDE Connect telephony signals for incoming and active calls.
+pub fn calls() -> Subscription<CallEvent> {
+    Subscription::run(|| {
+        stream::channel(8, async |mut out| {
+            let rule = MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .path_namespace(ROOT)
+                .interface("org.kde.kdeconnect.device.telephony")
+                .member("callReceived")
+                .build();
+            let signals = match (crate::bus::session().await, rule) {
+                (Ok(conn), Ok(rule)) => MessageStream::for_match_rule(rule, &conn, std::num::NonZero::new(32)).await,
+                (Err(err), _) | (_, Err(err)) => Err(err),
+            };
+            match signals {
+                Ok(mut signals) => {
+                    while let Some(Ok(msg)) = signals.next().await {
+                        if let Ok((event, number, contact)) = msg.body().deserialize::<(String, String, String)>() {
+                            _ = out.send(parse_call(&event, &number, &contact)).await;
+                        }
+                    }
+                }
+                Err(err) => tracing::warn!("cannot watch KDE Connect calls: {err}"),
+            }
+            futures::future::pending().await
+        })
+    })
+}
+
 /// Fires when the daemon says something changed (a device, its battery, a
 /// notification). Subscribed only while the popup shows the card.
 pub fn changes() -> Subscription<()> {
@@ -253,5 +306,27 @@ mod tests {
         assert!(super::newest(Vec::new()).is_empty());
         let ids = ["a", "0", "2"].map(String::from).to_vec();
         assert_eq!(super::newest(ids), ["2", "a", "0"]);
+    }
+
+    #[test]
+    fn parses_call_events() {
+        assert_eq!(
+            super::parse_call("ringing", "+12345", "Alice"),
+            super::CallEvent::Ringing { caller: "Alice".into() }
+        );
+        assert_eq!(
+            super::parse_call("talking", "+12345", "  "),
+            super::CallEvent::Talking { caller: "+12345".into() }
+        );
+        assert_eq!(super::parse_call("missedCall", "+12345", "Alice"), super::CallEvent::Ended);
+        assert_eq!(super::parse_call("other", "", ""), super::CallEvent::Ended);
+        let noisy = format!("\n\r  {}  ", "X".repeat(120));
+        match super::parse_call("ringing", "", &noisy) {
+            super::CallEvent::Ringing { caller } => {
+                assert_eq!(caller.chars().count(), 80);
+                assert!(!caller.chars().any(char::is_control));
+            }
+            other => panic!("expected Ringing, got {other:?}"),
+        }
     }
 }
