@@ -107,28 +107,91 @@ pub(crate) fn has_unsafe_config(config_text: &str) -> bool {
 
 /// One repository's state. Read only: no index refreshed (its lock would
 /// stop the user's own git meanwhile), no file monitor or hooks started, and
-/// repositories with `[filter]` / `[include]` entries in `.git/config` are
-/// skipped so untrusted clones cannot execute external filter drivers.
+/// repositories with `[filter]` / `[include]` entries in their git config
+/// (including worktree/submodule `gitdir:` pointers) are skipped so untrusted
+/// clones cannot execute external filter drivers.
 async fn status(path: String) -> Option<Repo> {
     if !path.starts_with('/') {
         return None;
     }
     if !crate::host::in_flatpak() {
-        let cfg_path = std::path::Path::new(&path).join(".git/config");
-        if let Ok(cfg) = crate::config::read_regular_string(&cfg_path, 256 * 1024)
-            && has_unsafe_config(&cfg)
-        {
-            tracing::warn!("git: skipping repository with filter/include config: {path}");
+        let dot_git = std::path::Path::new(&path).join(".git");
+        let git_dir = if dot_git.is_dir() {
+            dot_git
+        } else if dot_git.is_file() {
+            let text = crate::config::read_regular_string(&dot_git, 4096).ok()?;
+            let raw = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+            if raw.is_empty() {
+                return None;
+            }
+            let p = std::path::Path::new(raw);
+            if p.is_absolute() { p.to_path_buf() } else { std::path::Path::new(&path).join(p) }
+        } else {
             return None;
+        };
+        for cfg_path in [
+            git_dir.join("config"),
+            crate::config::read_regular_string(&git_dir.join("commondir"), 4096)
+                .ok()
+                .map(|c| {
+                    let c = c.trim();
+                    let cp = std::path::Path::new(c);
+                    if cp.is_absolute() { cp.join("config") } else { git_dir.join(cp).join("config") }
+                })
+                .unwrap_or_default(),
+        ] {
+            if !cfg_path.as_os_str().is_empty()
+                && let Ok(cfg) = crate::config::read_regular_string(&cfg_path, 256 * 1024)
+                && has_unsafe_config(&cfg)
+            {
+                tracing::warn!("git: skipping repository with filter/include config: {path}");
+                return None;
+            }
         }
     }
     let name = path.rsplit('/').next().unwrap_or_default().to_string();
-    let script = r#"cfg="$1/.git/config"
-if [ -f "$cfg" ] && grep -qiE '^[[:space:]]*\[(filter|include)' "$cfg" 2>/dev/null; then
-    exit 2
+    let out = if !crate::host::in_flatpak() {
+        crate::host::output(
+            "git",
+            &[
+                "--no-optional-locks",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-C",
+                &path,
+                "status",
+                "--ignore-submodules=all",
+                "--porcelain=v2",
+                "--branch",
+            ],
+            4,
+        )
+        .await
+        .ok()?
+    } else {
+        let script = r#"gd="$1/.git"
+if [ -f "$gd" ]; then
+    raw=$(head -n 1 "$gd" 2>/dev/null | tr -d '\r' | sed -n 's/^gitdir:[[:space:]]*//; s/[[:space:]]*$//p')
+    [ -n "$raw" ] || exit 2
+    case "$raw" in /*) gd="$raw" ;; *) gd="$1/$raw" ;; esac
 fi
-exec git --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$1" status --porcelain=v2 --branch"#;
-    let out = crate::host::output("sh", &["-c", script, "--", &path], 4).await.ok()?;
+for cfg in "$gd/config"; do
+    if [ -f "$cfg" ] && grep -qiE '^[[:space:]]*\[(filter|include)' "$cfg" 2>/dev/null; then
+        exit 2
+    fi
+done
+if [ -f "$gd/commondir" ]; then
+    cd_raw=$(head -n 1 "$gd/commondir" 2>/dev/null | tr -d '\r' | sed 's/[[:space:]]*$//')
+    case "$cd_raw" in /*) cd_cfg="$cd_raw/config" ;; *) cd_cfg="$gd/$cd_raw/config" ;; esac
+    if [ -f "$cd_cfg" ] && grep -qiE '^[[:space:]]*\[(filter|include)' "$cd_cfg" 2>/dev/null; then
+        exit 2
+    fi
+fi
+exec git --no-optional-locks -c core.fsmonitor=false -c core.hooksPath=/dev/null -C "$1" status --ignore-submodules=all --porcelain=v2 --branch"#;
+        crate::host::output("sh", &["-c", script, "--", &path], 4).await.ok()?
+    };
     Some(parse_porcelain_v2(name, path, &out))
 }
 
@@ -141,8 +204,12 @@ pub async fn scan(roots: Vec<String>) -> Vec<Repo> {
     if roots.is_empty() {
         return Vec::new();
     }
-    // Quiet about a root that isn't there, with what the others hold.
-    let mut args = vec!["-c", r#"find "$@" -maxdepth 3 -name .git 2>/dev/null; true"#, "sh"];
+    // Quiet about a root that isn't there, pruning heavy dependency/build dirs.
+    let mut args = vec![
+        "-c",
+        r#"find "$@" -maxdepth 3 \( -name .git -print -prune \) -o \( \( -name node_modules -o -name target -o -name dist -o -name build -o -name vendor -o -name .cache \) -prune \) 2>/dev/null; true"#,
+        "sh",
+    ];
     args.extend(roots.iter().map(String::as_str));
     let found = crate::host::output("sh", &args, 6).await.unwrap_or_default();
     // A few at a time: each is a process reading a whole working tree.

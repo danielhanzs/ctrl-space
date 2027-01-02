@@ -40,17 +40,26 @@ pub struct Load {
 }
 
 pub async fn sample() -> Option<Sample> {
-    let stat = tokio::fs::read_to_string("/proc/stat").await.ok()?;
-    let meminfo = tokio::fs::read_to_string("/proc/meminfo").await.ok()?;
-    let uptime_text = tokio::fs::read_to_string("/proc/uptime").await.ok();
-    let loadavg_text = tokio::fs::read_to_string("/proc/loadavg").await.ok();
-    // Outside a sandbox read /proc/net/dev directly; in Flatpak ask the host.
-    let net_text = if crate::host::in_flatpak() {
-        let out = crate::host::command("cat").arg("/proc/net/dev").kill_on_drop(true).output().await.ok()?;
-        String::from_utf8_lossy(&out.stdout).into_owned()
+    // Batch the local /proc reads into one spawn_blocking call instead of
+    // 4-5 sequential blocking-pool round trips every 2 seconds.
+    let in_flatpak = crate::host::in_flatpak();
+    let local = tokio::task::spawn_blocking(move || {
+        let stat = std::fs::read_to_string("/proc/stat").ok()?;
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let uptime_text = std::fs::read_to_string("/proc/uptime").ok();
+        let loadavg_text = std::fs::read_to_string("/proc/loadavg").ok();
+        let net_text = (!in_flatpak).then(|| std::fs::read_to_string("/proc/net/dev").ok()).flatten();
+        Some((stat, meminfo, uptime_text, loadavg_text, net_text))
+    });
+    let (local_res, host_net) = if in_flatpak {
+        let (l, n) = tokio::join!(local, crate::host::output("cat", &["/proc/net/dev"], 3));
+        (l.ok().flatten()?, n.ok()?)
     } else {
-        tokio::fs::read_to_string("/proc/net/dev").await.ok()?
+        let l = local.await.ok().flatten()?;
+        let net = l.4.clone()?;
+        (l, net)
     };
+    let (stat, meminfo, uptime_text, loadavg_text, _) = local_res;
     Some(Sample {
         at: Instant::now(),
         cpu: cpu(&stat)?,
@@ -58,7 +67,7 @@ pub async fn sample() -> Option<Sample> {
         swap: swap(&meminfo),
         uptime_secs: uptime_text.as_deref().and_then(uptime),
         load_avg: loadavg_text.as_deref().and_then(load_avg),
-        network: network(&net_text),
+        network: network(&host_net),
     })
 }
 
@@ -79,7 +88,7 @@ fn cpu(stat: &str) -> Option<(u64, u64)> {
     let fields: Vec<u64> = stat.lines().next()?.split_whitespace().skip(1).filter_map(|f| f.parse().ok()).collect();
     let all: u64 = fields.iter().take(8).sum();
     let idle = fields.get(3)? + fields.get(4).unwrap_or(&0);
-    Some((all - idle, all))
+    Some((all.saturating_sub(idle), all))
 }
 
 fn meminfo_field(meminfo: &str, name: &str) -> Option<u64> {
@@ -103,7 +112,7 @@ fn swap(meminfo: &str) -> Option<(u64, u64)> {
 /// Parses whole uptime seconds from `/proc/uptime` ("12345.67 98765.43").
 fn uptime(text: &str) -> Option<u64> {
     let secs: f64 = text.split_whitespace().next()?.parse().ok()?;
-    (secs.is_finite() && secs >= 0.0).then(|| secs as u64)
+    (secs.is_finite() && secs >= 0.0).then_some(secs as u64)
 }
 
 /// Parses 1, 5, and 15 minute load averages from `/proc/loadavg`.
@@ -152,8 +161,7 @@ pub type Traffic = (Instant, (u64, u64));
 
 pub async fn traffic() -> Option<Traffic> {
     let dev = if crate::host::in_flatpak() {
-        let out = crate::host::command("cat").arg("/proc/net/dev").output().await.ok()?;
-        String::from_utf8_lossy(&out.stdout).into_owned()
+        crate::host::output("cat", &["/proc/net/dev"], 3).await.ok()?
     } else {
         tokio::fs::read_to_string("/proc/net/dev").await.ok()?
     };
@@ -208,7 +216,9 @@ struct Card {
 }
 
 static PLACES: LazyLock<Places> = LazyLock::new(places);
-/// Set once nvidia-smi fails: not asked again.
+/// Backoff timestamp after nvidia-smi fails/times out (or permanent if not installed).
+static SMI_RETRY_AFTER: LazyLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
 static NO_SMI: AtomicBool = AtomicBool::new(false);
 
 fn places() -> Places {
@@ -286,20 +296,36 @@ pub async fn sensors() -> Sensors {
                 Gpu { name: c.name, temp, busy, asleep }
             })
             .collect();
-        (Sensors { cpu_temp: read(&p.cpu).map(|t| t / 1000.0), gpus }, ask_nvidia && !NO_SMI.load(Ordering::Relaxed))
+        let smi_ready = !NO_SMI.load(Ordering::Relaxed)
+            && SMI_RETRY_AFTER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none_or(|at| std::time::Instant::now() >= at);
+        (Sensors { cpu_temp: read(&p.cpu).map(|t| t / 1000.0), gpus }, ask_nvidia && smi_ready)
     })
     .await
     .unwrap_or_default();
     if ask_nvidia {
         let args = ["--query-gpu=pci.bus_id,temperature.gpu,utilization.gpu", "--format=csv,noheader,nounits"];
-        let read = crate::host::output("nvidia-smi", &args, 2).await.ok().map(|out| nvidia(&out)).unwrap_or_default();
-        if read.is_empty() {
-            // ponytail: one failure (or timeout) stops asking until a restart.
-            NO_SMI.store(true, Ordering::Relaxed);
+        let read = match crate::host::output("nvidia-smi", &args, 2).await {
+            Ok(out) => nvidia(&out),
+            Err(err) => {
+                if err.contains("No such file") || err.contains("not found") {
+                    NO_SMI.store(true, Ordering::Relaxed);
+                } else {
+                    *SMI_RETRY_AFTER.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(300));
+                }
+                Vec::new()
+            }
+        };
+        if !read.is_empty() {
+            *SMI_RETRY_AFTER.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         for (gpu, card) in s.gpus.iter_mut().zip(&PLACES.cards).filter(|(g, c)| c.smi && !g.asleep) {
             if let Some(&(_, temp, busy)) = read.iter().find(|(bus, ..)| same_bus(bus, &card.pci)) {
-                (gpu.temp, gpu.busy) = (Some(temp), Some(busy));
+                gpu.temp = temp;
+                gpu.busy = busy;
             }
         }
     }
@@ -307,13 +333,15 @@ pub async fn sensors() -> Sensors {
 }
 
 /// "00000000:01:00.0, 59, 7" a line: each card's PCI address, °C and
-/// percent busy.
-fn nvidia(out: &str) -> Vec<(String, f32, f32)> {
+/// percent busy (either may be `[N/A]`).
+fn nvidia(out: &str) -> Vec<(String, Option<f32>, Option<f32>)> {
     out.lines()
         .filter_map(|line| {
             let mut parts = line.split(',').map(str::trim);
             let (bus, temp, busy) = (parts.next()?, parts.next()?, parts.next()?);
-            Some((bus.to_string(), temp.parse().ok()?, busy.parse::<f32>().ok()? / 100.0))
+            let temp = temp.parse::<f32>().ok().filter(|v| v.is_finite());
+            let busy = busy.parse::<f32>().ok().filter(|v| v.is_finite()).map(|b| b / 100.0);
+            (temp.is_some() || busy.is_some()).then(|| (bus.to_string(), temp, busy))
         })
         .collect()
 }
@@ -345,13 +373,50 @@ impl Disk {
     }
 }
 
-/// The root's, and the home's if it's another filesystem. From the host's
-/// df: a sandbox's / is its own.
+/// The root's, and the home's if it's another filesystem. Outside Flatpak
+/// uses `statvfs` directly with zero subprocesses; in Flatpak asks the host's
+/// `df` because a sandbox's `/` is its own.
 pub async fn disks() -> Vec<Disk> {
+    if !crate::host::in_flatpak() {
+        return tokio::task::spawn_blocking(disks_native).await.unwrap_or_default();
+    }
     crate::host::output("env", &["LC_ALL=C", "df", "-P", "-k", "/", "/home"], 3)
         .await
         .map(|out| df(&out))
         .unwrap_or_default()
+}
+
+fn disks_native() -> Vec<Disk> {
+    use std::ffi::CString;
+    use std::os::unix::fs::MetadataExt;
+    let mut seen_devs: Vec<u64> = Vec::new();
+    let mut out = Vec::new();
+    for mount in ["/", "/home"] {
+        let Ok(meta) = std::fs::metadata(mount) else { continue };
+        let dev = meta.dev();
+        if seen_devs.contains(&dev) {
+            continue;
+        }
+        let Ok(c_mount) = CString::new(mount) else { continue };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_mount` is a valid NUL-terminated path and `st` is valid writable memory.
+        if unsafe { libc::statvfs(c_mount.as_ptr(), &mut st) } != 0 {
+            continue;
+        }
+        let unit = if st.f_frsize > 0 { st.f_frsize } else { st.f_bsize } as u64;
+        let blocks = st.f_blocks as u64;
+        let bfree = st.f_bfree as u64;
+        let bavail = st.f_bavail as u64;
+        // Match `df -k` (1024-byte blocks): used = (blocks - bfree), total = used + bavail.
+        let used = blocks.saturating_sub(bfree).saturating_mul(unit) / 1024;
+        let free = bavail.saturating_mul(unit) / 1024;
+        if used + free == 0 {
+            continue;
+        }
+        seen_devs.push(dev);
+        out.push(Disk { mount: mount.to_string(), used, total: used + free });
+    }
+    out
 }
 
 /// "Filesystem 1024-blocks Used Available Capacity Mounted on", then a
@@ -433,7 +498,7 @@ mod tests {
 
     #[test]
     fn reads_sensors_and_disks() {
-        assert_eq!(nvidia("00000000:01:00.0, 59, 7\n"), vec![("00000000:01:00.0".into(), 59.0, 0.07)]);
+        assert_eq!(nvidia("00000000:01:00.0, 59, 7\n"), vec![("00000000:01:00.0".into(), Some(59.0), Some(0.07))]);
         assert_eq!(nvidia("00000000:01:00.0, [N/A], [N/A]"), vec![]);
         assert!(same_bus("00000000:01:00.0", "0000:01:00.0"));
         assert!(same_bus("00000000:0A:00.0", "0000:0a:00.0"));

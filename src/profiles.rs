@@ -162,7 +162,7 @@ pub fn starter(kind: StarterKind) -> PopupLayout {
 
 fn normalized_columns(layout: Layout, columns: Option<u8>) -> u8 {
     let default = match layout {
-        Layout::Fullscreen => 3,
+        Layout::Fullscreen => 2,
         Layout::Dropdown | Layout::Side | Layout::SideLeft => 1,
     };
     columns.unwrap_or(default).clamp(1, 3)
@@ -296,12 +296,11 @@ pub fn apply(prefs: &mut Prefs, profile: &PopupLayout, scripts: &[ScriptCard]) -
             prefs.desktop_popup_also = popup_also;
             prefs.desktop_panel_hidden.retain(|card| pinned_cards.contains(card));
             if prefs.desktop_hide_panel_info {
-                let new_cards: Vec<Section> = pinned_cards
-                    .iter()
-                    .copied()
-                    .filter(|card| card.has_panel_info() && !prefs.is_pinned(*card) && !prefs.desktop_panel_hidden.contains(card))
-                    .collect();
-                prefs.desktop_panel_hidden.extend(new_cards);
+                for card in &pinned_cards {
+                    if card.has_panel_info() && !prefs.is_pinned(*card) && !prefs.desktop_panel_hidden.contains(card) {
+                        prefs.desktop_panel_hidden.push(*card);
+                    }
+                }
             }
             prefs.desktop_stacks = stacks;
             changed = true;
@@ -334,11 +333,14 @@ pub fn matches(prefs: &Prefs, profile: &PopupLayout) -> bool {
             && prefs.compact == profile.compact
             && prefs.sections == profile.sections
             && prefs.placement == profile.placement
+            && prefs.pinned == profile.pinned
     } else {
         true
     };
     let desktop_ok = match &profile.desktop_stacks {
-        Some(stacks) => prefs.desktop_stacks == *stacks,
+        Some(stacks) => {
+            prefs.desktop_stacks == *stacks && prefs.desktop_popup_also == profile.desktop_popup_also
+        }
         None => true,
     };
     popup_ok && desktop_ok
@@ -530,8 +532,10 @@ mod tests {
 
     #[test]
     fn previous_layout_cushion_keeps_original_unsaved_state_across_multiple_clicks() {
-        let mut prefs = Prefs::default();
-        prefs.sections = vec![Section::Status, Section::Controls, Section::Habits];
+        let mut prefs = Prefs {
+            sections: vec![Section::Status, Section::Controls, Section::Habits],
+            ..Default::default()
+        };
         let mut previous = None;
 
         // First jump from unsaved custom layout -> captures original layout.
@@ -548,10 +552,12 @@ mod tests {
 
     #[test]
     fn save_scoped_captures_and_restores_desktop_only_and_combined_profiles() {
-        let mut prefs = Prefs::default();
-        prefs.layout = Layout::Side;
-        prefs.desktop_stacks = vec![DesktopStack { id: 1, cards: vec![Section::Calendar, Section::Weather], ..Default::default() }];
-        prefs.desktop_popup_also = vec![Section::Calendar];
+        let mut prefs = Prefs {
+            layout: Layout::Side,
+            desktop_stacks: vec![DesktopStack { id: 1, cards: vec![Section::Calendar, Section::Weather], ..Default::default() }],
+            desktop_popup_also: vec![Section::Calendar],
+            ..Default::default()
+        };
 
         let mut profiles = Vec::new();
         assert!(!save_scoped(&mut profiles, &prefs, "Empty", false, false));
@@ -608,9 +614,11 @@ mod tests {
         assert!(legacy.has_popup);
         assert!(legacy.desktop_stacks.is_none());
 
-        let mut prefs = Prefs::default();
-        prefs.sections = vec![Section::Status, Section::Controls, Section::Habits];
-        prefs.desktop_stacks = vec![DesktopStack { id: 1, cards: vec![Section::Notes], ..Default::default() }];
+        let mut prefs = Prefs {
+            sections: vec![Section::Status, Section::Controls, Section::Habits],
+            desktop_stacks: vec![DesktopStack { id: 1, cards: vec![Section::Notes], ..Default::default() }],
+            ..Default::default()
+        };
         let mut previous = None;
         capture_previous_if_unsaved(&mut previous, &prefs, &[]);
 

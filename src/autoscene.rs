@@ -15,8 +15,8 @@ pub struct Watch {
     /// The day each daily time last fired: (scene, hour, minute). Guards
     /// a clock set back (the hour that comes twice).
     fired_on: HashMap<(u32, u8, u8), civil::Date>,
-    /// A camera in use at the last look.
-    camera: bool,
+    /// A camera in use at the last look (None before the first check).
+    camera: Option<bool>,
     /// The battery read at least once.
     battery_seen: bool,
     /// Charging state at the last battery reading.
@@ -39,6 +39,9 @@ impl Watch {
     /// and those whose battery level or charger state changed.
     /// `battery`: percent and charging.
     pub fn tick(&mut self, scenes: &[Scene], now: civil::DateTime, battery: Option<(f64, bool)>) -> Vec<u32> {
+        // Prune state for scenes that were removed so maps never grow unboundedly.
+        self.fired_on.retain(|&(id, _, _), _| scenes.iter().any(|s| s.id == id));
+        self.low.retain(|&(id, _)| scenes.iter().any(|s| s.id == id));
         let mut on = Vec::new();
         let last = self.last.replace(now);
         for scene in scenes {
@@ -99,7 +102,9 @@ impl Watch {
 
     /// The camera looked at: the scenes it switches on as it comes on or goes off.
     pub fn camera(&mut self, scenes: &[Scene], in_use: bool) -> Vec<u32> {
-        let was = std::mem::replace(&mut self.camera, in_use);
+        let Some(was) = self.camera.replace(in_use) else {
+            return Vec::new();
+        };
         if !was && in_use {
             with(scenes, &Trigger::CameraOn)
         } else if was && !in_use {
@@ -150,16 +155,29 @@ impl Watch {
     /// for a device with the trigger's words in its name (none: any device).
     pub fn bluetooth(&mut self, scenes: &[Scene], connected: &[String]) -> Vec<u32> {
         let (added, _) = turnover(&mut self.seen_bt, connected.iter().map(|s| s.trim().to_ascii_lowercase()));
-        firing(scenes, |t| matches!(t, Trigger::BluetoothConnected(name) if added.iter().any(|d| d.contains(&name.trim().to_ascii_lowercase()))))
+        firing(scenes, |t| {
+            let Trigger::BluetoothConnected(name) = t else { return false };
+            let needle = name.trim().to_ascii_lowercase();
+            added.iter().any(|d| d.contains(&needle))
+        })
     }
 
     /// Running process names updated: fires `AppRunning` when a matching process starts.
     pub fn apps(&mut self, scenes: &[Scene], running: &[String]) -> Vec<u32> {
         let (added, _) = turnover(&mut self.seen_apps, running.iter().map(|s| s.trim().to_ascii_lowercase()));
         firing(scenes, |t| {
-            // The kernel keeps 15 letters of a name: a longer one is known by those.
-            let cut = |name: &str| name.trim().to_ascii_lowercase().chars().take(15).collect::<String>();
-            matches!(t, Trigger::AppRunning(name) if !name.trim().is_empty() && added.iter().any(|a| a.contains(&cut(name))))
+            let Trigger::AppRunning(name) = t else { return false };
+            let lowered = name.trim().to_ascii_lowercase();
+            if lowered.is_empty() {
+                return false;
+            }
+            // Linux `/proc/<pid>/comm` truncates at 15 bytes (TASK_COMM_LEN - 1).
+            let mut end = lowered.len().min(15);
+            while !lowered.is_char_boundary(end) {
+                end -= 1;
+            }
+            let needle = &lowered[..end];
+            added.iter().any(|a| a.contains(needle))
         })
     }
 }
@@ -299,6 +317,10 @@ mod tests {
         assert_eq!(w.camera(&scenes, false), [3]);
         assert!(w.camera(&scenes, false).is_empty());
         assert_eq!(w.camera(&scenes, true), [1]);
+        // First observation already active establishes baseline without firing CameraOn.
+        let mut active_start = Watch::default();
+        assert!(active_start.camera(&scenes, true).is_empty());
+        assert_eq!(active_start.camera(&scenes, false), [3]);
         assert_eq!(with(&scenes, &Trigger::MeetingStarts), [2]);
         assert_eq!(with(&scenes, &Trigger::MeetingEnds), [4]);
     }

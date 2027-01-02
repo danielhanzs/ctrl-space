@@ -61,7 +61,7 @@ struct Agent {
 async fn from_network_manager(header: &zbus::message::Header<'_>, conn: &zbus::Connection) -> zbus::fdo::Result<()> {
     let nm = zbus::fdo::DBusProxy::new(conn)
         .await?
-        .get_name_owner("org.freedesktop.NetworkManager".try_into().map_err(zbus::Error::from)?)
+        .get_name_owner("org.freedesktop.NetworkManager".try_into()?)
         .await?;
     if header.sender().map(|s| s.as_str()) != Some(nm.as_str()) {
         return Err(zbus::fdo::Error::AccessDenied("only NetworkManager may ask".into()));
@@ -89,6 +89,7 @@ fn secret_key(setting: &str) -> Option<&'static str> {
 
 #[zbus::interface(name = "org.freedesktop.NetworkManager.SecretAgent")]
 impl Agent {
+    #[allow(clippy::too_many_arguments)]
     async fn get_secrets(
         &self,
         #[zbus(header)] header: zbus::message::Header<'_>,
@@ -166,22 +167,20 @@ pub fn subscription() -> Subscription<Event> {
     Subscription::run(|| {
         stream::channel(4, async |mut out| {
             let (tx, mut rx) = mpsc::channel(4);
-            let conn = async {
-                let conn = zbus::connection::Builder::system()
-                    .serve_at("/org/freedesktop/NetworkManager/SecretAgent", Agent { requests: tx })
-                    .build()
-                    .await?;
-                register(&conn).await?;
-                zbus::Result::Ok(conn)
-            }
-            .await;
-            let conn = match conn {
+            let conn = match zbus::connection::Builder::system()
+                .serve_at("/org/freedesktop/NetworkManager/SecretAgent", Agent { requests: tx })
+                .build()
+                .await
+            {
                 Ok(conn) => conn,
                 Err(err) => {
-                    tracing::error!("cannot register the secret agent: {err}");
+                    tracing::error!("cannot start the secret agent: {err}");
                     return futures::future::pending().await;
                 }
             };
+            if let Err(err) = register(&conn).await {
+                tracing::warn!("secret agent registration deferred (waiting for NetworkManager): {err}");
+            }
             // A restarted NetworkManager forgets its agents: register again.
             let restarts = match zbus::fdo::DBusProxy::new(&conn).await {
                 Ok(dbus) => dbus
@@ -204,10 +203,10 @@ pub fn subscription() -> Subscription<Event> {
                         let back = change
                             .and_then(|c| c.args().ok().map(|a| a.new_owner().is_some()))
                             .unwrap_or(false);
-                        if back {
-                            if let Err(err) = register(&conn).await {
-                                tracing::warn!("cannot register the secret agent again: {err}");
-                            }
+                        if back
+                            && let Err(err) = register(&conn).await
+                        {
+                            tracing::warn!("cannot register the secret agent again: {err}");
                         }
                     }
                 }
@@ -369,6 +368,10 @@ mod keyring {
     pub async fn store(label: &str, uuid: &str, setting: &str, key: &str, secret: &str) {
         let result = async {
             let conn = crate::bus::session().await?;
+            // Unlock the default collection before CreateItem so locked keyrings prompt cleanly.
+            if let Ok(default_path) = OwnedObjectPath::try_from("/org/freedesktop/secrets/aliases/default") {
+                _ = unlock(&conn, vec![default_path]).await;
+            }
             let session = session(&conn).await?;
             let props = HashMap::from([
                 (

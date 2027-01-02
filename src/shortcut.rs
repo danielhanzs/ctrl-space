@@ -38,7 +38,9 @@ pub fn subscription() -> Subscription<()> {
                 tracing::warn!("no keyboard shortcut: {err}");
             }
             while rx.next().await.is_some() {
-                _ = out.send(()).await;
+                if out.send(()).await.is_err() {
+                    return;
+                }
             }
             futures::future::pending().await
         })

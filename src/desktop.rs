@@ -106,7 +106,7 @@ fn touchpad_text() -> Option<(String, std::path::PathBuf)> {
     Some((text, user))
 }
 
-/// Where `state:`'s value is in the RON struct text (only outside string literals).
+/// Where `state:`'s value is in the RON struct text (only outside string literals and comments).
 fn state_value(text: &str) -> Option<std::ops::Range<usize>> {
     let trimmed = text.trim();
     if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
@@ -126,22 +126,49 @@ fn state_value(text: &str) -> Option<std::ops::Range<usize>> {
             i += 1;
             continue;
         }
+        // Skip RON line comments (`// ...`) and block comments (`/* ... */`).
+        if bytes[i] == b'/' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i + 1] == b'*' {
+                i += 2;
+                let mut comment_depth = 1usize;
+                while i + 1 < bytes.len() && comment_depth > 0 {
+                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                        comment_depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        comment_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+        }
         match bytes[i] {
             b'"' => in_str = true,
             b'(' | b'[' | b'{' => depth += 1,
             b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
-            _ if depth == 1 && text[i..].starts_with("state") => {
+            _ if depth == 1 && bytes[i..].starts_with(b"state") => {
                 let prev_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
                 let after = i + "state".len();
-                let rest = text.get(after..)?;
-                let ws_len = rest.len() - rest.trim_start().len();
-                if prev_ok && rest[ws_len..].starts_with(':') {
-                    let colon = after + ws_len;
-                    let val_rest = &text[colon + 1..];
-                    let start = colon + 1 + val_rest.len() - val_rest.trim_start().len();
-                    let end = start + text[start..].find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(text.len() - start);
-                    if start < end {
-                        return Some(start..end);
+                if prev_ok && text.is_char_boundary(after) && let Some(rest) = text.get(after..) {
+                    let ws_len = rest.len() - rest.trim_start().len();
+                    if rest[ws_len..].starts_with(':') {
+                        let colon = after + ws_len;
+                        let val_rest = &text[colon + 1..];
+                        let start = colon + 1 + val_rest.len() - val_rest.trim_start().len();
+                        let end = start + text[start..].find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(text.len() - start);
+                        if start < end {
+                            return Some(start..end);
+                        }
                     }
                 }
             }
@@ -182,23 +209,107 @@ pub fn set_touchpad(enabled: bool) {
 
 const SCREENSAVER: &str = "org.freedesktop.ScreenSaver";
 
-/// Keeps the screen on and the computer awake; the cookie ends it.
-pub async fn inhibit_idle(reason: &str) -> Option<u32> {
-    // Inhibitions end with the connection that made them: the shared one lives on.
-    let conn = crate::bus::session().await.ok()?;
-    let reply = conn
-        .call_method(Some(SCREENSAVER), "/org/freedesktop/ScreenSaver", Some(SCREENSAVER), "Inhibit", &(crate::APP_ID, reason))
-        .await
-        .inspect_err(|e| tracing::warn!("cannot keep awake: {e}"))
-        .ok()?;
-    reply.body().deserialize().ok()
+#[derive(Clone, Debug)]
+pub struct IdleInhibit {
+    screensaver: Option<u32>,
+    portal: Option<zbus::OwnedObjectPath>,
+    logind: Option<std::sync::Arc<std::os::fd::OwnedFd>>,
 }
 
-pub async fn allow_idle(cookie: u32) {
+/// Keeps the screen on and the computer awake; dropping/allowing ends it.
+/// Combines ScreenSaver (with XDG Inhibit portal fallback) and systemd-logind
+/// so idle & sleep inhibition work across COSMIC 1.12+, Flatpak, and other desktops.
+pub async fn inhibit_idle(reason: &str) -> Option<IdleInhibit> {
+    let screensaver = match crate::bus::session().await {
+        Ok(conn) => conn
+            .call_method(
+                Some(SCREENSAVER),
+                "/org/freedesktop/ScreenSaver",
+                Some(SCREENSAVER),
+                "Inhibit",
+                &(crate::APP_ID, reason),
+            )
+            .await
+            .inspect_err(|e| tracing::debug!("screensaver inhibit unavailable: {e}"))
+            .ok()
+            .and_then(|r| r.body().deserialize::<u32>().ok()),
+        Err(_) => None,
+    };
+
+    let portal = if screensaver.is_none() {
+        match crate::bus::session().await {
+            Ok(conn) => {
+                let options: std::collections::HashMap<&str, zbus::Variant<'_>> =
+                    std::collections::HashMap::from([("reason", reason.into())]);
+                // Flags: 4 (Suspend) | 8 (Idle) = 12
+                conn.call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    "/org/freedesktop/portal/desktop",
+                    Some("org.freedesktop.portal.Inhibit"),
+                    "Inhibit",
+                    &("", 12u32, options),
+                )
+                .await
+                .inspect_err(|e| tracing::debug!("portal inhibit unavailable: {e}"))
+                .ok()
+                .and_then(|r| r.body().deserialize::<zbus::OwnedObjectPath>().ok())
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let logind = match crate::bus::system().await {
+        Ok(conn) => conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1",
+                Some("org.freedesktop.login1.Manager"),
+                "Inhibit",
+                &("idle:sleep", "Ctrl Space", reason, "block"),
+            )
+            .await
+            .inspect_err(|e| tracing::debug!("logind inhibit unavailable: {e}"))
+            .ok()
+            .and_then(|r| r.body().deserialize::<zbus::OwnedFd>().ok())
+            .map(|fd| std::sync::Arc::new(std::os::fd::OwnedFd::from(fd))),
+        Err(_) => None,
+    };
+
+    if screensaver.is_none() && portal.is_none() && logind.is_none() {
+        tracing::warn!("cannot keep awake: screensaver, portal, and logind inhibit all failed");
+        return None;
+    }
+    Some(IdleInhibit { screensaver, portal, logind })
+}
+
+pub async fn allow_idle(inhibit: IdleInhibit) {
+    let IdleInhibit { screensaver, portal, logind } = inhibit;
+    drop(logind);
     if let Ok(conn) = crate::bus::session().await {
-        _ = conn
-            .call_method(Some(SCREENSAVER), "/org/freedesktop/ScreenSaver", Some(SCREENSAVER), "UnInhibit", &(cookie,))
-            .await;
+        if let Some(cookie) = screensaver {
+            _ = conn
+                .call_method(
+                    Some(SCREENSAVER),
+                    "/org/freedesktop/ScreenSaver",
+                    Some(SCREENSAVER),
+                    "UnInhibit",
+                    &(cookie,),
+                )
+                .await;
+        }
+        if let Some(req) = portal {
+            _ = conn
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    req.as_str(),
+                    Some("org.freedesktop.portal.Request"),
+                    "Close",
+                    &(),
+                )
+                .await;
+        }
     }
 }
 
@@ -291,6 +402,18 @@ mod tests {
         // Rejects non-RON or `state:` hidden inside string literals.
         assert!(super::state_value("not ron state: Enabled").is_none());
         assert!(super::state_value("(\n    note: \"state: Enabled\",\n)").is_none());
+    }
+
+    #[test]
+    fn state_value_skips_utf8_and_comments() {
+        let ron = "(\n    // state: Disabled — ékezetes komment\n    /* state: Disabled */\n    note: \"áéíóú\",\n    state: Enabled,\n)";
+        let range = super::state_value(ron).expect("found state");
+        assert_eq!(&ron[range], "Enabled");
+    }
+
+    #[test]
+    fn open_self_pidfd_succeeds() {
+        assert!(super::open_self_pidfd().is_some());
     }
 }
 
@@ -404,13 +527,26 @@ pub fn answers() -> Subscription<Answer> {
 
 const GAMEMODE: &str = "com.feralinteractive.GameMode";
 
+fn open_self_pidfd() -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `pidfd_open(getpid(), 0)` returns a new owned fd on >= 0 or -1 on error.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, std::process::id() as libc::pid_t, 0u32) };
+    if fd >= 0 {
+        // SAFETY: `fd` is a valid, freshly opened file descriptor owned exclusively by us.
+        Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as std::os::fd::RawFd) })
+    } else {
+        None
+    }
+}
+
 /// Feral GameMode: None when it isn't installed; else whether it's on.
 /// Asked of the desktop portal. Outside the Flatpak, only once the daemon
 /// runs (asking would start it); inside, the sandbox hides its bus name, so
 /// the portal's answer is what tells it's there.
 pub async fn gamemode() -> Option<bool> {
     let conn = crate::bus::session().await.ok()?;
-    if !crate::host::in_flatpak() {
+    let in_flatpak = crate::host::in_flatpak();
+    if !in_flatpak {
         let bus = zbus::fdo::DBusProxy::new(&conn).await.ok()?;
         let name = zbus::names::BusName::try_from(GAMEMODE).ok()?;
         if !bus.name_has_owner(name).await.unwrap_or(false) {
@@ -418,7 +554,7 @@ pub async fn gamemode() -> Option<bool> {
             return installed.then_some(false);
         }
     }
-    let reply = conn
+    if let Ok(reply) = conn
         .call_method(
             Some("org.freedesktop.portal.Desktop"),
             "/org/freedesktop/portal/desktop",
@@ -427,9 +563,27 @@ pub async fn gamemode() -> Option<bool> {
             &("org.freedesktop.portal.GameMode", "Active"),
         )
         .await
-        .ok()?;
-    let value: zbus::OwnedVariant = reply.body().deserialize().ok()?;
-    bool::try_from(value).ok()
+        && let Ok(value) = reply.body().deserialize::<zbus::OwnedVariant>()
+        && let Ok(active) = bool::try_from(value)
+    {
+        return Some(active);
+    }
+    if !in_flatpak
+        && let Ok(reply) = conn
+            .call_method(
+                Some(GAMEMODE),
+                "/com/feralinteractive/GameMode",
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &(GAMEMODE, "ClientCount"),
+            )
+            .await
+        && let Ok(value) = reply.body().deserialize::<zbus::OwnedVariant>()
+        && let Ok(count) = i32::try_from(value)
+    {
+        return Some(count > 0);
+    }
+    None
 }
 
 /// Holds GameMode on, as a game would, or lets it go. There's no switch:
@@ -437,17 +591,52 @@ pub async fn gamemode() -> Option<bool> {
 pub async fn hold_gamemode(on: bool) -> bool {
     let Ok(conn) = crate::bus::session().await else { return false };
     let pid = std::process::id() as i32;
-    let reply = conn
-        .call_method(
+    let portal_reply = if let Some(pidfd) = open_self_pidfd() {
+        let res = conn
+            .call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.GameMode"),
+                if on { "RegisterGameByPIDFd" } else { "UnregisterGameByPIDFd" },
+                &(zbus::Fd::from(&pidfd), zbus::Fd::from(&pidfd)),
+            )
+            .await;
+        if res.is_ok() {
+            res
+        } else {
+            conn.call_method(
+                Some("org.freedesktop.portal.Desktop"),
+                "/org/freedesktop/portal/desktop",
+                Some("org.freedesktop.portal.GameMode"),
+                if on { "RegisterGame" } else { "UnregisterGame" },
+                &(pid,),
+            )
+            .await
+        }
+    } else {
+        conn.call_method(
             Some("org.freedesktop.portal.Desktop"),
             "/org/freedesktop/portal/desktop",
             Some("org.freedesktop.portal.GameMode"),
             if on { "RegisterGame" } else { "UnregisterGame" },
             &(pid,),
         )
-        .await;
+        .await
+    };
+    let reply = if portal_reply.is_err() && !crate::host::in_flatpak() {
+        conn.call_method(
+            Some(GAMEMODE),
+            "/com/feralinteractive/GameMode",
+            Some(GAMEMODE),
+            if on { "RegisterGame" } else { "UnregisterGame" },
+            &(pid,),
+        )
+        .await
+    } else {
+        portal_reply
+    };
     // GameMode answers a refusal with a negative number, not an error.
-    match reply.and_then(|r| r.body().deserialize::<i32>().map_err(Into::into)) {
+    match reply.and_then(|r| r.body().deserialize::<i32>()) {
         Ok(result) if result >= 0 => true,
         Ok(result) => {
             tracing::warn!("game mode refused: {result}");

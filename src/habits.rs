@@ -63,9 +63,9 @@ pub fn is_done_on(habit: &Habit, day: Date) -> bool {
 pub fn toggle(habits: &mut [Habit], id: u32, day: Date) -> bool {
     let Some(habit) = habits.iter_mut().find(|h| h.id == id) else { return false };
     let key = day.to_string();
-    if let Some(pos) = habit.done_dates.iter().position(|d| d == &key) {
-        habit.done_dates.remove(pos);
-    } else {
+    let before = habit.done_dates.len();
+    habit.done_dates.retain(|d| d != &key);
+    if habit.done_dates.len() == before {
         habit.done_dates.push(key);
     }
     if let Ok(cutoff) = day.checked_sub(jiff::Span::new().days(KEPT_DAYS)) {
@@ -133,5 +133,17 @@ mod tests {
         toggle(&mut list, id, today);
         assert_eq!(streak(&list[0], today), 2);
         assert!(!toggle(&mut list, id + 1, today));
+    }
+
+    #[test]
+    fn toggle_clears_duplicate_dates() {
+        let mut list = vec![Habit {
+            id: 1,
+            name: "Water".into(),
+            done_dates: vec!["2026-12-06".into(), "2026-12-06".into()],
+        }];
+        let today = date(2026, 12, 6);
+        assert!(toggle(&mut list, 1, today));
+        assert!(list[0].done_dates.is_empty());
     }
 }

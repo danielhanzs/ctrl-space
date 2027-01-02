@@ -1,5 +1,58 @@
 # Changelog
 
+## 2.5.3 — 2027-01-02
+
+- **Bug fixes & GitHub issues resolved.**
+  - **Keep Awake & Game Mode (#42):** Keep Awake now acquires a `systemd-logind`
+    `idle:sleep` block inhibitor alongside `org.freedesktop.ScreenSaver` (with
+    XDG Inhibit portal fallback). Game Mode uses `RegisterGameByPIDFd` /
+    `UnregisterGameByPIDFd` via `pidfd` on the portal for reliable Flatpak
+    support, with direct D-Bus fallback on native installs.
+  - **Popup focus loss (#43):** Handled `PopupEvent::Unfocused` to dismiss the
+    main popup when clicking outside (with a 250 ms panel-button toggle
+    debounce), while keeping header menus and grabbing right-click solo popups
+    open until dismissed natively.
+  - **Configuration clarity & reset (#49):** Added **Configuration locations**
+    and a two-step **Reset settings to defaults** button in *Settings → About*,
+    documented Flatpak vs. native paths in the README, prevented leftover
+    `desktop_stacks` from hiding cards in Flatpak, and added a compact fallback
+    Settings bar when `Status` is pinned desktop-only natively.
+  - **Brightness after reboot (#50):** Added a `/sys/class/backlight` fallback
+    when `cosmic-settings-daemon` has not populated brightness yet, watched for
+    `NameOwnerChanged`, and refreshed brightness on popup open.
+  - **Configurable Status bar (#51):** Added a settings page for the **Status**
+    card to toggle the user profile & greeting, battery & peripheral charge,
+    system settings shortcut, and power menu button individually.
+  - Fixed symlink handling for Flatpak `.desktop` icons and `~/.face` avatars,
+    D-Bus `ObjectManager` BlueZ filtering across daemon restarts, theme/clipboard
+    busy-loops, `MAX_STDOUT` handling in `host::output`, localized
+    `XDG_PICTURES_DIR` screenshot cleanup, EDS `TZID=` due dates, duplicate habit
+    clearing, `unpin_card_on` default output resolution, and `without_commands`
+    scrubbing.
+- **Native Linux backends (fewer external CLI dependencies).**
+  - Replaced `ddcutil` on native installs with direct DDC/CI over `/dev/i2c-*`
+    and EDID model detection (`ddcutil` kept as Flatpak fallback).
+  - Replaced `systemctl` on native installs with direct
+    `org.freedesktop.systemd1` D-Bus calls (`ALLOW_INTERACTIVE_AUTH`).
+  - Replaced `ss`, `ps`, `kill`, and SSH `sh` scanning on native installs with
+    `/proc`, `libc::kill`, and a pure-Rust `~/.ssh/config` + `Include` reader.
+  - Replaced `kdeconnect-cli` shell probing with D-Bus activatable-name lookup.
+  - Switched `audio::read()` to 2 `pactl -f json` calls instead of 8
+    subprocesses, parallelized `--check` probes, cached package manager &
+    locale lookups, and bounded image decoding (`8192×8192`, `128 MiB`).
+- **UI, settings & packaging polish.**
+  - Added `CancelDrag` on window unfocus, accent-insensitive multi-word search
+    in Settings, cleanup of deleted custom tiles/scripts/scenes across
+    `panel_tiles` and `widget_profiles`, per-window Frost measurement tracking,
+    `OpenRefresh` background disk polling, and degenerate-bounds guards in
+    `sky`/`tilefx`.
+  - Fixed `release.yml`, `release.sh`, `flake.nix`, `install.sh` (`--locked`
+    and `ctrl-space` symlink), AUR `PKGBUILD`, RPM spec, AppImage default
+    `--standalone`, and Flatpak KDE Connect D-Bus permissions.
+- **Dependencies.**
+  - Bumped `tokio` (`1.55.0`), `zbus` (`6.9.0`), `tracing-subscriber`
+    (`0.3.24`), and `libcosmic` / `iced` (`a5384bc`).
+
 ## 2.5.2 — 2026-12-27
 
 - **Dynamic Island on the panel & expanded live activities.**

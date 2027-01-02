@@ -35,6 +35,9 @@ cp -f "$appdir/${id}.desktop" "$appdir/usr/share/applications/${id}.desktop"
 cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
+if [ "$#" -eq 0 ]; then
+    set -- --standalone
+fi
 exec "$HERE/usr/bin/cosmic-ext-applet-ctrl-space" "$@"
 EOF
 chmod 0755 "$appdir/AppRun"

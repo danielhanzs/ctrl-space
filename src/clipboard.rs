@@ -69,18 +69,26 @@ pub fn save(entries: &[Entry]) {
     crate::config::save_list(crate::config::private("clipboard.json"), entries, "clipboard history");
 }
 
-/// Saved off the UI thread via Tokio's blocking pool (compact JSON, written
-/// and synced to disk), one at a time, never overwritten by an earlier snapshot.
+/// Saved off the UI thread (compact JSON, written and synced to disk),
+/// one at a time, never overwritten by an earlier snapshot.
 pub fn save_later(entries: Vec<Entry>) {
-    let at = Instant::now();
-    tokio::task::spawn_blocking(move || {
-        static WRITTEN: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
-        let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        if written.is_none_or(|w| w < at) {
-            *written = Some(at);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_SEQ: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = LAST_SEQ.fetch_add(1, Ordering::AcqRel) + 1;
+    let work = move || {
+        static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if WRITTEN_SEQ.load(Ordering::Acquire) < seq {
+            WRITTEN_SEQ.store(seq, Ordering::Release);
             save(&entries);
         }
-    });
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(work);
+    } else {
+        std::thread::spawn(work);
+    }
 }
 
 /// The saved images that no entry names any more, removed: once, as Ctrl Space
@@ -97,8 +105,18 @@ pub fn tidy(entries: &[Entry]) {
     }
 }
 
-/// An image's file gone with its entry. Not in a preview: nothing of the
-/// user's is written there, or removed.
+/// Removes a saved clipboard image file on a background thread so UI clicks
+/// never block on filesystem syscalls.
+pub fn remove_image_later(file: String) {
+    if !is_safe_image_name(&file) || crate::config::previewing() {
+        return;
+    }
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || remove_image(&file));
+    } else {
+        remove_image(&file);
+    }
+}
 pub fn remove_image(file: &str) {
     if !is_safe_image_name(file) {
         return;
@@ -113,6 +131,20 @@ pub fn remove_image(file: &str) {
     }
 }
 
+/// Decodes an untrusted image with explicit dimension and allocation limits to
+/// prevent decompression-bomb OOMs.
+pub(crate) fn decode_image_bounded(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
 /// The saved images of these files, small, for the card.
 pub fn load_thumbs(files: &[String]) -> Vec<(String, image::RgbaImage)> {
     let Some(dir) = images_dir() else { return Vec::new() };
@@ -121,7 +153,7 @@ pub fn load_thumbs(files: &[String]) -> Vec<(String, image::RgbaImage)> {
             return None;
         }
         let bytes = crate::config::read_regular_bounded(&dir.join(file), MAX_IMAGE_BYTES as u64).ok()?;
-        Some((file.clone(), fit(image::load_from_memory(&bytes).ok()?.to_rgba8(), THUMB)))
+        Some((file.clone(), fit(decode_image_bounded(&bytes)?.to_rgba8(), THUMB)))
     };
     files.iter().filter_map(small).collect()
 }
@@ -182,7 +214,7 @@ pub fn sample_thumbs() -> Vec<(String, image::RgbaImage)> {
 
     // 2. Clean dark analytics chart card
     let mut img2 = vec![0u8; (w * h * 4) as usize];
-    for px in img2.chunks_exact_mut(4) {
+    for px in img2.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[26, 30, 38, 255]);
     }
     let bars = [36u32, 58, 44, 78, 66, 92, 72];
@@ -288,7 +320,8 @@ pub fn clear_unpinned(entries: &mut Vec<Entry>) -> bool {
 }
 
 /// Case-insensitive substring check without allocating for ASCII strings.
-fn contains_ignore_case(hay: &str, needle_lower: &str) -> bool {
+/// `needle_lower` must already be lowercased.
+pub(crate) fn contains_ignore_case(hay: &str, needle_lower: &str) -> bool {
     if hay.is_ascii() && needle_lower.is_ascii() {
         let nb = needle_lower.as_bytes();
         if nb.is_empty() {
@@ -324,7 +357,7 @@ pub fn fit(img: image::RgbaImage, (w, h): (u32, u32)) -> image::RgbaImage {
 /// one copied again is the same file. None if it isn't one, or can't be kept.
 fn process_image(raw: &[u8], is_png: bool) -> Option<Captured> {
     use std::hash::{Hash, Hasher};
-    let rgba = image::load_from_memory(raw).ok()?.to_rgba8();
+    let rgba = decode_image_bounded(raw)?.to_rgba8();
     let size = rgba.dimensions();
     if size.0 == 0 || size.1 == 0 {
         return None;
@@ -388,11 +421,11 @@ fn serve_wayland_image(png_bytes: std::sync::Arc<Vec<u8>>) -> Result<(), String>
             protocol::{wl_registry::WlRegistry, wl_seat::WlSeat},
         },
     };
-    use std::io::Write;
 
     struct ServeState {
         bytes: std::sync::Arc<Vec<u8>>,
         done: bool,
+        senders: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
     impl Dispatch<WlRegistry, GlobalListContents> for ServeState {
         fn event(_: &mut Self, _: &WlRegistry, _: cosmic::cctk::wayland_client::protocol::wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
@@ -417,10 +450,22 @@ fn serve_wayland_image(png_bytes: std::sync::Arc<Vec<u8>>) -> Result<(), String>
         ) {
             match event {
                 zwlr_data_control_source_v1::Event::Send { fd, .. } => {
+                    use std::sync::atomic::Ordering;
+                    if state.senders.load(Ordering::Acquire) >= 4 {
+                        return;
+                    }
+                    state.senders.fetch_add(1, Ordering::AcqRel);
+                    let senders = state.senders.clone();
                     let bytes = state.bytes.clone();
                     std::thread::spawn(move || {
-                        let mut file = std::fs::File::from(fd);
-                        _ = file.write_all(&bytes);
+                        struct Guard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                        impl Drop for Guard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            }
+                        }
+                        let _guard = Guard(senders);
+                        write_all_timeout(fd, &bytes, Duration::from_secs(3));
                     });
                 }
                 zwlr_data_control_source_v1::Event::Cancelled => {
@@ -443,7 +488,11 @@ fn serve_wayland_image(png_bytes: std::sync::Arc<Vec<u8>>) -> Result<(), String>
     device.set_selection(Some(&source));
     _ = conn.flush();
 
-    let mut state = ServeState { bytes: png_bytes, done: false };
+    let mut state = ServeState {
+        bytes: png_bytes,
+        done: false,
+        senders: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
     while !state.done {
         queue.blocking_dispatch(&mut state).map_err(|e| e.to_string())?;
     }
@@ -452,6 +501,44 @@ fn serve_wayland_image(png_bytes: std::sync::Arc<Vec<u8>>) -> Result<(), String>
     mgr.destroy();
     _ = conn.flush();
     Ok(())
+}
+
+/// Writes `bytes` to `fd` non-blockingly with a total timeout so a stalled
+/// paste client cannot pin a worker thread and 16 MiB buffer indefinitely.
+fn write_all_timeout(fd: std::os::fd::OwnedFd, bytes: &[u8], timeout: Duration) {
+    use std::{io::Write, os::fd::AsRawFd};
+    let raw_fd = fd.as_raw_fd();
+    // SAFETY: fcntl on an owned pipe fd we control.
+    let flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFL) };
+    if flags >= 0 {
+        unsafe { libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+    let mut file = std::fs::File::from(fd);
+    let until = Instant::now() + timeout;
+    let mut offset = 0;
+    while offset < bytes.len() {
+        let Some(left) = until.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        let mut pfd = libc::pollfd { fd: raw_fd, events: libc::POLLOUT, revents: 0 };
+        // SAFETY: valid pollfd for `file` which stays open during this call.
+        let rc = unsafe { libc::poll(&mut pfd, 1, left.as_millis() as i32) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        if rc == 0 {
+            return;
+        }
+        match file.write(&bytes[offset..]) {
+            Ok(0) => return,
+            Ok(n) => offset += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
 }
 
 /// Copied text and images as they're copied, also while Ctrl Space's popup is
@@ -464,9 +551,15 @@ pub fn subscription() -> cosmic::iced::Subscription<Captured> {
     use cosmic::iced::{Subscription, futures::SinkExt, stream};
     Subscription::run_with(std::any::TypeId::of::<Entry>(), |_| {
         stream::channel(8, |mut output: cosmic::iced::futures::channel::mpsc::Sender<Captured>| async move {
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Captured>();
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Captured>(16);
+            // Dropping `wake_tx` on unsubscribe wakes the Wayland poll() loop immediately.
+            let wake = std::io::pipe().ok();
+            let (wake_rx, _wake_tx) = match wake {
+                Some((r, w)) => (Some(r), Some(w)),
+                None => (None, None),
+            };
             std::thread::spawn(move || {
-                if let Err(err) = watch_wayland(tx) {
+                if let Err(err) = watch_wayland(tx, wake_rx) {
                     tracing::warn!("native wayland clipboard watcher unavailable: {err}");
                 }
             });
@@ -512,7 +605,14 @@ fn read_all(mut pipe: std::io::PipeReader, cap: usize) -> Option<Vec<u8>> {
         let left = until.checked_duration_since(Instant::now())?;
         let mut waited = libc::pollfd { fd: pipe.as_raw_fd(), events: libc::POLLIN, revents: 0 };
         // SAFETY: one pollfd of ours, a pipe open as long as `pipe` lives.
-        if unsafe { libc::poll(&mut waited, 1, left.as_millis() as i32) } <= 0 {
+        let rc = unsafe { libc::poll(&mut waited, 1, left.as_millis() as i32) };
+        if rc < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return None;
+        }
+        if rc == 0 {
             return None;
         }
         match pipe.read(&mut some).ok()? {
@@ -525,7 +625,10 @@ fn read_all(mut pipe: std::io::PipeReader, cap: usize) -> Option<Vec<u8>> {
     }
 }
 
-fn watch_wayland(tx: tokio::sync::mpsc::UnboundedSender<Captured>) -> Result<(), String> {
+fn watch_wayland(
+    tx: tokio::sync::mpsc::Sender<Captured>,
+    wake_rx: Option<std::io::PipeReader>,
+) -> Result<(), String> {
     use cosmic::cctk::{
         sctk::reexports::protocols_wlr::data_control::v1::client::{
             zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
@@ -543,7 +646,8 @@ fn watch_wayland(tx: tokio::sync::mpsc::UnboundedSender<Captured>) -> Result<(),
 
     struct WlState {
         offers: HashMap<u32, Vec<String>>,
-        tx: tokio::sync::mpsc::UnboundedSender<Captured>,
+        tx: tokio::sync::mpsc::Sender<Captured>,
+        readers: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl Dispatch<WlRegistry, GlobalListContents> for WlState {
@@ -580,26 +684,44 @@ fn watch_wayland(tx: tokio::sync::mpsc::UnboundedSender<Captured>) -> Result<(),
         ) {
             match event {
                 zwlr_data_control_device_v1::Event::DataOffer { id } => {
+                    if state.offers.len() >= 64 {
+                        state.offers.clear();
+                    }
                     state.offers.insert(id.id().protocol_id(), Vec::new());
                 }
+                zwlr_data_control_device_v1::Event::Selection { id: None } => {
+                    state.offers.clear();
+                }
+                zwlr_data_control_device_v1::Event::PrimarySelection { id: None } => {}
                 zwlr_data_control_device_v1::Event::Selection { id: Some(offer) } => {
                     let mimes = state.offers.remove(&offer.id().protocol_id()).unwrap_or_default();
                     let offered = |wanted: &[&'static str]| wanted.iter().copied().find(|m| mimes.iter().any(|x| x == m));
                     let image = offered(&["image/png", "image/webp", "image/jpeg"]);
                     let mime = image.or_else(|| offered(&["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING"]));
                     // Nothing of a password manager's is even read.
-                    if let (Some(mime), false, Ok((reader, writer))) = (mime, is_sensitive_mime(&mimes.join("\n")), std::io::pipe()) {
+                    if let (Some(mime), false, Ok((reader, writer))) = (mime, is_sensitive_mime(&mimes.join("\n")), std::io::pipe())
+                        && state.readers.load(std::sync::atomic::Ordering::Acquire) < 4
+                    {
                         offer.receive(mime.to_string(), writer.as_fd());
                         drop(writer);
                         _ = conn.flush();
+                        state.readers.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let readers = state.readers.clone();
                         let tx = state.tx.clone();
                         std::thread::spawn(move || {
+                            struct Guard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                            impl Drop for Guard {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                                }
+                            }
+                            let _guard = Guard(readers);
                             let captured = match image {
                                 Some(mime) => read_all(reader, MAX_IMAGE_BYTES).and_then(|raw| process_image(&raw, mime == "image/png")),
                                 None => (read_all(reader, MAX_TEXT_BYTES).and_then(|raw| String::from_utf8(raw).ok())).filter(|text| !text.trim().is_empty()).map(Captured::Text),
                             };
                             if let Some(captured) = captured {
-                                _ = tx.send(captured);
+                                _ = tx.try_send(captured);
                             }
                         });
                     }
@@ -625,9 +747,45 @@ fn watch_wayland(tx: tokio::sync::mpsc::UnboundedSender<Captured>) -> Result<(),
     let mgr: ZwlrDataControlManagerV1 = globals.bind(&qh, 1..=2, ()).map_err(|e| e.to_string())?;
     let device = mgr.get_data_device(&seat, &qh, ());
     tracing::debug!("watching the clipboard through the compositor");
-    let mut state = WlState { offers: HashMap::new(), tx };
+    let mut state = WlState {
+        offers: HashMap::new(),
+        tx,
+        readers: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
     while !state.tx.is_closed() {
-        queue.blocking_dispatch(&mut state).map_err(|e| e.to_string())?;
+        queue.dispatch_pending(&mut state).map_err(|e| e.to_string())?;
+        _ = queue.flush();
+        if let Some(guard) = queue.prepare_read() {
+            use std::os::fd::AsRawFd;
+            let wl_fd = guard.connection_fd().as_raw_fd();
+            let wake_fd = wake_rx.as_ref().map(|r| r.as_raw_fd()).unwrap_or(-1);
+            let mut pfds = [
+                libc::pollfd { fd: wl_fd, events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+            ];
+            let nfds = if wake_fd >= 0 { 2 } else { 1 };
+            // SAFETY: valid pollfds referencing live fds for the duration of this call.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 1000) };
+            if rc > 0 && nfds == 2 && pfds[1].revents != 0 {
+                break;
+            }
+            if rc > 0 && (pfds[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0) {
+                return Err("wayland clipboard disconnected".into());
+            }
+            if rc > 0 && (pfds[0].revents & libc::POLLIN != 0) {
+                if let Err(err) = guard.read()
+                    && !matches!(err, cosmic::cctk::wayland_client::backend::WaylandError::Io(ref e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                {
+                    return Err(err.to_string());
+                }
+            } else {
+                drop(guard);
+            }
+            if rc < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        }
+        queue.dispatch_pending(&mut state).map_err(|e| e.to_string())?;
     }
     // The connection may be shared: what's ours goes, not left to it.
     device.destroy();

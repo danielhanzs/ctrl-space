@@ -3,7 +3,7 @@
 //! Screen brightness backend: COSMIC Settings Daemon on COSMIC,
 //! sysfs + logind `Session.SetBrightness` elsewhere.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::OnceLock;
 
 use cosmic::iced::{Subscription, stream};
@@ -135,6 +135,7 @@ pub async fn set_kde_powerdevil(level: f32) -> zbus::Result<()> {
     .map(drop)
 }
 
+#[cfg(test)]
 pub fn read_backlight(dir: &Path) -> Option<f32> {
     let max: f32 = std::fs::read_to_string(dir.join("max_brightness"))
         .ok()?
@@ -152,19 +153,62 @@ pub fn read_backlight(dir: &Path) -> Option<f32> {
     Some((actual / max).clamp(0.0, 1.0))
 }
 
+fn cached_max_brightness(device: &str) -> Option<f32> {
+    use std::{
+        collections::HashMap,
+        sync::{LazyLock, Mutex},
+    };
+    static MAX: LazyLock<Mutex<HashMap<String, f32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(&val) = MAX.lock().unwrap_or_else(|e| e.into_inner()).get(device) {
+        return (val > 0.0).then_some(val);
+    }
+    let dir = Path::new("/sys/class/backlight").join(device);
+    let max: f32 = std::fs::read_to_string(dir.join("max_brightness"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    if max <= 0.0 {
+        return None;
+    }
+    MAX.lock().unwrap_or_else(|e| e.into_inner()).insert(device.to_string(), max);
+    Some(max)
+}
+
 pub fn read_device(device: &str) -> Option<f32> {
-    read_backlight(&Path::new("/sys/class/backlight").join(device))
+    let max = cached_max_brightness(device)?;
+    let actual: f32 = std::fs::read_to_string(Path::new("/sys/class/backlight").join(device).join("actual_brightness"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some((actual / max).clamp(0.0, 1.0))
+}
+
+/// Fallback read across `/sys/class/backlight` (e.g. when `cosmic-settings-daemon`
+/// has not yet populated its brightness properties after reboot).
+pub fn read_any_backlight() -> Option<f32> {
+    let device = pick_backlight_device(Path::new("/sys/class/backlight"))?;
+    read_device(&device)
+}
+
+/// Fallback write via logind using the best backlight device under `/sys/class/backlight`.
+pub async fn set_any_backlight(level: f32) -> zbus::Result<()> {
+    let Some(device) = tokio::task::spawn_blocking(|| pick_backlight_device(Path::new("/sys/class/backlight")))
+        .await
+        .ok()
+        .flatten()
+    else {
+        return Ok(());
+    };
+    set_backlight(&device, level).await
 }
 
 pub async fn set_backlight(device: &str, level: f32) -> zbus::Result<()> {
-    let dir = PathBuf::from("/sys/class/backlight").join(device);
-    let max: f32 = std::fs::read_to_string(dir.join("max_brightness"))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0.0);
-    if max <= 0.0 {
+    let dev = device.to_string();
+    let Some(max) = tokio::task::spawn_blocking(move || cached_max_brightness(&dev)).await.ok().flatten() else {
         return Ok(());
-    }
+    };
     let value = (level.clamp(0.0, 1.0) * max).round().max(1.0) as u32;
     let conn = crate::bus::system().await?;
     conn.call_method(
@@ -183,7 +227,7 @@ pub async fn set_backlight(device: &str, level: f32) -> zbus::Result<()> {
 pub fn backlight_changes(device: &str) -> Subscription<()> {
     let device = device.to_string();
     Subscription::run_with(format!("backlight-{device}"), move |id| {
-        let device = id.trim_start_matches("backlight-").to_string();
+        let device = id.strip_prefix("backlight-").unwrap_or(id).to_string();
         stream::channel(4, move |mut out: futures::channel::mpsc::Sender<()>| async move {
             use std::os::fd::AsRawFd;
             use tokio::io::{Interest, unix::AsyncFd};

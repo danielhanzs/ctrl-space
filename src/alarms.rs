@@ -27,7 +27,7 @@ pub struct Alarm {
 
 impl Alarm {
     pub fn time(&self) -> civil::Time {
-        civil::time(self.hour, self.minute, 0, 0)
+        civil::time(self.hour.clamp(0, 23), self.minute.clamp(0, 59), 0, 0)
     }
 }
 
@@ -81,11 +81,15 @@ fn parse_unit_duration(word: &str) -> Option<u64> {
 pub fn timer(input: &str) -> Option<(Duration, String)> {
     split(input, |word| {
         let secs = match word.split_once(':') {
-            Some((m, s)) if s.len() == 2 => m.parse::<u64>().ok()? * 60 + s.parse::<u64>().ok().filter(|s| *s < 60)?,
+            Some((m, s)) if s.len() == 2 => m
+                .parse::<u64>()
+                .ok()?
+                .checked_mul(60)?
+                .checked_add(s.parse::<u64>().ok().filter(|s| *s < 60)?)?,
             Some(_) => return None,
             None => {
                 if word.bytes().all(|b| b.is_ascii_digit()) {
-                    word.parse::<u64>().ok()? * 60
+                    word.parse::<u64>().ok()?.checked_mul(60)?
                 } else {
                     parse_unit_duration(word)?
                 }
@@ -146,7 +150,7 @@ pub fn ring(alarms: &mut Vec<Alarm>, now: &ZonedDateTime) -> Vec<Alarm> {
         if a.at > secs {
             return true;
         }
-        if secs - a.at < STALE {
+        if secs.saturating_sub(a.at) < STALE {
             told.push(a.clone());
         }
         let repeat = a.daily || a.weekdays;
@@ -246,5 +250,13 @@ mod tests {
         assert_eq!(alarms[0].at, at + 24 * 3600);
         // 2026-12-01 is Tuesday, so weekday alarm next rings Wednesday.
         assert_eq!(alarms[2].at, at + 24 * 3600);
+    }
+
+    #[test]
+    fn clamps_invalid_alarm_and_rejects_timer_overflow() {
+        let bad = Alarm { id: 1, hour: 99, minute: -5, name: String::new(), daily: false, weekdays: false, at: 0 };
+        assert_eq!(bad.time(), civil::time(23, 0, 0, 0));
+        assert_eq!(timer("307445734561825861"), None);
+        assert_eq!(timer("307445734561825861:05"), None);
     }
 }

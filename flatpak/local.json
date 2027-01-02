@@ -22,6 +22,8 @@
     "--talk-name=org.mpris.MediaPlayer2.*",
     "--talk-name=org.a11y.Bus",
     "--talk-name=org.gnome.evolution.dataserver.*",
+    "--talk-name=org.kde.kdeconnect",
+    "--talk-name=org.kde.kdeconnect.daemon",
     "--system-talk-name=org.freedesktop.NetworkManager",
     "--system-talk-name=org.bluez",
     "--system-talk-name=org.freedesktop.UPower",

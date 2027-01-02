@@ -721,6 +721,15 @@ strings!(
     standalone_unsupported,
     edit_widgets,
     quit,
+    card_status_hint,
+    status_user,
+    status_battery,
+    status_system_settings,
+    status_power,
+    config_locations,
+    config_locations_hint,
+    reset_settings,
+    reset_settings_confirm,
 );
 
 pub static T: LazyLock<Strings> = LazyLock::new(|| load(&LOADER));
@@ -944,15 +953,32 @@ fn first_weekday() -> i64 {
 
 /// The interface language's code, as "hu" or "en".
 pub fn language() -> String {
-    DesktopLanguageRequester::requested_languages()
-        .first()
-        .map(|l| l.language.to_string())
-        .unwrap_or_else(|| "en".into())
+    static LANG: LazyLock<String> = LazyLock::new(|| {
+        DesktopLanguageRequester::requested_languages()
+            .first()
+            .map(|l| l.language.to_string())
+            .unwrap_or_else(|| "en".into())
+    });
+    LANG.clone()
 }
 
-/// Whether the region reads temperatures in Fahrenheit.
+/// Whether the region reads temperatures in Fahrenheit (honoring `LC_MEASUREMENT`).
 pub fn fahrenheit() -> bool {
-    matches!(LOCALE.id.region.map(|r| r.to_string()).as_deref(), Some("US" | "LR" | "MM" | "BS" | "BZ" | "KY" | "PW"))
+    static F: LazyLock<bool> = LazyLock::new(|| {
+        let locale = ["LC_ALL", "LC_MEASUREMENT", "LANG"]
+            .iter()
+            .find_map(|key| {
+                let raw = std::env::var(key).ok()?;
+                let raw = raw.split(['.', '@']).next()?.replace('_', "-");
+                raw.parse::<Locale>().ok()
+            })
+            .unwrap_or_else(|| LOCALE.clone());
+        matches!(
+            locale.id.region.as_ref().map(|r| r.as_str()),
+            Some("US" | "LR" | "MM" | "BS" | "BZ" | "KY" | "PW")
+        )
+    });
+    *F
 }
 
 /// "Thu", "Cs"
@@ -967,13 +993,15 @@ pub fn week_offset(date: jiff::civil::Date) -> i64 {
 
 /// The calendar's column heads, from the first day of the week.
 pub fn weekday_heads() -> Vec<String> {
-    // 2024-01-01 was a Monday.
-    (0..7)
-        .map(|i| {
-            let day = jiff::civil::date(2024, 1, 1 + ((i + first_weekday()) % 7) as i8);
+    // 2024-01-01 was a Monday; compute the seven weekday labels once.
+    static NAMES: LazyLock<[String; 7]> = LazyLock::new(|| {
+        std::array::from_fn(|i| {
+            let day = jiff::civil::date(2024, 1, 1 + i as i8);
             weekday(day, jiff::civil::Time::midnight())
         })
-        .collect()
+    });
+    let start = first_weekday() as usize;
+    (0..7).map(|i| NAMES[(i + start) % 7].clone()).collect()
 }
 
 #[cfg(test)]
@@ -1077,7 +1105,7 @@ mod tests {
                 assert!(line.contains("{ $apps }"), "{file}: {id} lacks the app names");
             }
             let lang: unic_langid::LanguageIdentifier = file.split('/').next().unwrap().parse().expect("a language");
-            i18n_embed::select(&*LOADER, &Localizations, &[lang.clone()]).expect("loads");
+            i18n_embed::select(&*LOADER, &Localizations, std::slice::from_ref(&lang)).expect("loads");
             assert!(LOADER.has("wifi"), "{file} does not load");
             languages += 1;
         }

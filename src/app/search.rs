@@ -3,9 +3,18 @@
 //! Typing on the popup: open windows, installed applications (Start Menu /
 //! launcher), tiles, cards, quick commands, calculator, and settings to open.
 
+use std::sync::LazyLock;
+
 use super::*;
 
 use crate::apps::fold;
+
+static FOLDED_SECTIONS: LazyLock<Vec<(Section, String)>> = LazyLock::new(|| {
+    Section::ALL.into_iter().map(|s| (s, fold(section_name(s)))).collect()
+});
+
+static FOLDED_SETTINGS_LABELS: LazyLock<(String, String)> =
+    LazyLock::new(|| (fold(T.ctrl_space_settings), fold(T.card_settings)));
 
 /// A result the arrow keys can stand on, and Enter runs: which of what's
 /// shown is lit.
@@ -19,12 +28,12 @@ pub(super) enum SelectedHit {
     Settings(usize),
 }
 
-fn matches_folded(folded_query: &str, text: &str) -> bool {
-    if folded_query.trim().is_empty() {
+fn matches_words(words: &[&str], text: &str) -> bool {
+    if words.is_empty() {
         return true;
     }
     let folded_text = fold(text);
-    folded_query.split_whitespace().all(|word| folded_text.contains(word))
+    words.iter().all(|word| folded_text.contains(word))
 }
 
 fn words_match_pre_folded(query_words: &[&str], pre_folded: &str) -> bool {
@@ -84,10 +93,10 @@ impl App {
         let words: Vec<&str> = fq.split_whitespace().collect();
         let quick = self.quick_action_folded(&fq);
         let sum = if quick.is_none() { self.sum() } else { None };
-        let tiles = self.tile_matches_folded(&fq);
+        let tiles = self.tile_matches_words(&words);
         let windows = self.window_hits_words(&words);
         let apps = self.app_hits_words(&words);
-        let settings = self.settings_hits_folded(&fq);
+        let settings = self.settings_hits_words(&words);
 
         let mut nav_order: Vec<SelectedHit> = Vec::new();
         if quick.is_some() {
@@ -147,13 +156,6 @@ impl App {
             .collect()
     }
 
-    /// Open windows matching the query by title or app_id.
-    pub(super) fn window_hits(&self) -> Vec<&workspaces::OpenWindow> {
-        let fq = fold(&self.query);
-        let words: Vec<&str> = fq.split_whitespace().collect();
-        self.window_hits_words(&words)
-    }
-
     fn app_hits_words(&self, words: &[&str]) -> Vec<&crate::apps::DesktopApp> {
         if words.is_empty() {
             return Vec::new();
@@ -181,20 +183,7 @@ impl App {
         r0
     }
 
-    /// Installed desktop applications matching the query (prefix matches ranked first).
-    pub(super) fn app_hits(&self) -> Vec<&crate::apps::DesktopApp> {
-        let fq = fold(&self.query);
-        let words: Vec<&str> = fq.split_whitespace().collect();
-        self.app_hits_words(&words)
-    }
-
-    /// The tiles shown whose name or line under it matches, and whether it
-    /// was the name.
-    fn tile_matches(&self) -> Vec<(Tile, bool)> {
-        self.tile_matches_folded(&fold(&self.query))
-    }
-
-    fn tile_matches_folded(&self, fq: &str) -> Vec<(Tile, bool)> {
+    fn tile_matches_words(&self, words: &[&str]) -> Vec<(Tile, bool)> {
         self.prefs
             .tiles
             .iter()
@@ -202,8 +191,8 @@ impl App {
             .filter(|t| self.available(*t))
             .filter_map(|t| {
                 let view = self.tile(t);
-                let named = matches_folded(fq, &view.title);
-                (named || matches_folded(fq, &view.subtitle)).then_some((t, named))
+                let named = matches_words(words, &view.title);
+                (named || matches_words(words, &view.subtitle)).then_some((t, named))
             })
             .collect()
     }
@@ -211,11 +200,18 @@ impl App {
     /// A card as found: whole if its name matches; of the controls, the
     /// tiles that match, `picked` of them lit.
     pub(super) fn found_with(&self, section: Section, fq: &str, tile_hits: &[(Tile, bool)], picked: Option<Tile>) -> Option<(Element<'_, Message>, Look)> {
-        let name = match section {
-            Section::Script(id) => self.prefs.scripts.iter().find(|c| c.id == id).map(|c| c.name.as_str()).unwrap_or_default(),
-            _ => section_name(section),
+        let words: Vec<&str> = fq.split_whitespace().collect();
+        let matched = match section {
+            Section::Script(id) => {
+                let name = self.prefs.scripts.iter().find(|c| c.id == id).map(|c| c.name.as_str()).unwrap_or_default();
+                matches_words(&words, name)
+            }
+            _ => FOLDED_SECTIONS
+                .iter()
+                .find(|(s, _)| *s == section)
+                .is_some_and(|(_, folded)| words.is_empty() || words_match_pre_folded(&words, folded)),
         };
-        if matches_folded(fq, name) {
+        if matched {
             return self.section(section);
         }
         let hits: Vec<Tile> = if section == Section::Controls {
@@ -226,19 +222,15 @@ impl App {
         (!hits.is_empty()).then(|| (self.tiles_of(&hits, picked), Look::Padded))
     }
 
-    /// Settings to open: Ctrl Space's (None), or a card's page.
-    pub(super) fn settings_hits(&self) -> Vec<Option<Section>> {
-        self.settings_hits_folded(&fold(&self.query))
-    }
-
-    fn settings_hits_folded(&self, fq: &str) -> Vec<Option<Section>> {
-        let mut hits: Vec<_> = Section::ALL
-            .into_iter()
-            .filter(|s| matches_folded(fq, section_name(*s)))
+    fn settings_hits_words(&self, words: &[&str]) -> Vec<Option<Section>> {
+        let mut hits: Vec<_> = FOLDED_SECTIONS
+            .iter()
+            .filter(|(_, folded)| words.is_empty() || words_match_pre_folded(words, folded))
             .take(3)
-            .map(Some)
+            .map(|(s, _)| Some(*s))
             .collect();
-        if matches_folded(fq, T.ctrl_space_settings) || matches_folded(fq, T.card_settings) {
+        let (ctrl_s, card_s) = &*FOLDED_SETTINGS_LABELS;
+        if words.is_empty() || words_match_pre_folded(words, ctrl_s) || words_match_pre_folded(words, card_s) {
             hits.insert(0, None);
         }
         hits
@@ -252,11 +244,6 @@ impl App {
     /// Quick command from the search bar:
     /// "timer 10 tea", "alarm 7:30 wake", "todo Buy milk", "note Remember X",
     /// "ssh host", "docker restart web", "habit Read".
-    fn quick_action(&self) -> Option<(String, &'static str, &'static str, Message)> {
-        let fq = fold(self.query.trim());
-        self.quick_action_folded(&fq)
-    }
-
     fn quick_action_folded(&self, fq: &str) -> Option<(String, &'static str, &'static str, Message)> {
         let trimmed = self.query.trim();
         if !self.prefs.sections.contains(&Section::RecentFiles) && !self.prefs.is_pinned(Section::RecentFiles) {
@@ -304,10 +291,11 @@ impl App {
             return Some((rest.to_string(), "accessories-text-editor-symbolic", T.section_notes, Message::QuickNote(rest.to_string())));
         }
         if cmd.eq_ignore_ascii_case("ssh") {
+            let rest_lower = rest.to_lowercase();
             let target = self
                 .ssh_hosts
                 .iter()
-                .find(|h| h.name.to_ascii_lowercase().contains(&rest.to_ascii_lowercase()))
+                .find(|h| crate::clipboard::contains_ignore_case(&h.name, &rest_lower))
                 .map(|h| h.name.clone())
                 .unwrap_or_else(|| rest.to_string());
             return Some((format!("ssh {target}"), "utilities-terminal-symbolic", "SSH", Message::Ssh(target)));
@@ -350,23 +338,25 @@ impl App {
     /// and apps to find), windows, apps, tiles by the line under their
     /// name, settings.
     fn navigable_hits(&self) -> Vec<(SelectedHit, Message)> {
+        let fq = fold(&self.query);
+        let words: Vec<&str> = fq.split_whitespace().collect();
         let mut hits = Vec::new();
-        if let Some((_, _, _, msg)) = self.quick_action() {
+        if let Some((_, _, _, msg)) = self.quick_action_folded(&fq) {
             hits.push((SelectedHit::Quick, msg));
         } else if let Some((value, _)) = self.sum() {
             hits.push((SelectedHit::Sum, Message::Copy(value)));
         }
-        let (named, other): (Vec<_>, Vec<_>) = self.tile_matches().into_iter().partition(|(_, named)| *named);
+        let (named, other): (Vec<_>, Vec<_>) = self.tile_matches_words(&words).into_iter().partition(|(_, named)| *named);
         let tile = |(tile, _)| (SelectedHit::Tile(tile), Message::TileClick(tile));
         hits.extend(named.into_iter().map(tile));
-        for (i, win) in self.window_hits().into_iter().enumerate() {
+        for (i, win) in self.window_hits_words(&words).into_iter().enumerate() {
             hits.push((SelectedHit::Window(i), Message::WindowActivate(win.id.clone())));
         }
-        for (i, app) in self.app_hits().into_iter().enumerate() {
+        for (i, app) in self.app_hits_words(&words).into_iter().enumerate() {
             hits.push((SelectedHit::App(i), Message::LaunchApp(app.id.clone())));
         }
         hits.extend(other.into_iter().map(tile));
-        for (i, s) in self.settings_hits().into_iter().enumerate() {
+        for (i, s) in self.settings_hits_words(&words).into_iter().enumerate() {
             hits.push((SelectedHit::Settings(i), Message::OpenCardSettings(s)));
         }
         hits
@@ -435,7 +425,7 @@ impl App {
         let cells = hits.iter().enumerate().map(|(i, win)| {
             let icon_name = self.app_icon_for(&win.app_id).unwrap_or("focus-windows-symbolic");
             let main = self.card_item_styled(
-                icons::app_icon(icon_name),
+                icons::any(icon_name),
                 crate::clipboard::one_line(&win.title, 42),
                 Some(T.open_window.to_string()),
                 win.active,
@@ -458,7 +448,7 @@ impl App {
         let cells = hits.iter().enumerate().map(|(i, app)| {
             let icon_name = if app.icon.is_empty() { "application-x-executable-symbolic" } else { app.icon.as_str() };
             let subtitle = (!app.comment.is_empty()).then(|| crate::clipboard::one_line(&app.comment, 44));
-            self.card_item_styled(icons::app_icon(icon_name), app.name.as_str(), subtitle, false, selected == Some(SelectedHit::App(i)), Some(Message::LaunchApp(app.id.clone())))
+            self.card_item_styled(icons::any(icon_name), app.name.as_str(), subtitle, false, selected == Some(SelectedHit::App(i)), Some(Message::LaunchApp(app.id.clone())))
         });
         (!hits.is_empty()).then(|| (hits_grid(T.installed_apps, slots, cells.collect()), Look::Padded))
     }
@@ -586,7 +576,9 @@ mod tests {
 
     /// What's typed is in the text, case, accents and word order aside.
     fn matches(query: &str, text: &str) -> bool {
-        matches_folded(&fold(query), text)
+        let fq = fold(query);
+        let words: Vec<&str> = fq.split_whitespace().collect();
+        matches_words(&words, text)
     }
 
     #[test]

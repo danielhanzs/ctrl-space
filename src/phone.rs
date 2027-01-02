@@ -58,14 +58,24 @@ pub fn preview(name: &str) -> Vec<Device> {
     }]
 }
 
-/// KDE Connect running, or there to run.
+/// KDE Connect running, activatable over D-Bus, or installed on PATH.
 pub async fn installed() -> bool {
-    if let Ok(conn) = crate::bus::session().await
-        && service(&conn).await.is_some()
-    {
-        return true;
+    if let Ok(conn) = crate::bus::session().await {
+        if service(&conn).await.is_some() {
+            return true;
+        }
+        if let Ok(bus) = zbus::fdo::DBusProxy::new(&conn).await
+            && bus
+                .list_activatable_names()
+                .await
+                .unwrap_or_default()
+                .iter()
+                .any(|n| SERVICES.contains(&n.as_str()))
+        {
+            return true;
+        }
     }
-    crate::host::output("sh", &["-c", "command -v kdeconnect-cli"], 5).await.is_ok()
+    crate::platform::commands::on_path("kdeconnect-cli")
 }
 
 /// The paired devices in reach; None: the daemon isn't running.
@@ -160,7 +170,8 @@ pub fn calls() -> Subscription<CallEvent> {
             };
             match signals {
                 Ok(mut signals) => {
-                    while let Some(Ok(msg)) = signals.next().await {
+                    while let Some(res) = signals.next().await {
+                        let Ok(msg) = res else { continue };
                         if let Ok((event, number, contact)) = msg.body().deserialize::<(String, String, String)>() {
                             _ = out.send(parse_call(&event, &number, &contact)).await;
                         }

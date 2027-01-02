@@ -71,6 +71,7 @@ else
     sed -i "0,/^version = \".*\"/s//version = \"$version\"/" Cargo.toml
     sed -i "s/^pkgver=.*/pkgver=$version/" packaging/aur/PKGBUILD packaging/aur/PKGBUILD-bin
     sed -i "s/^Version:.*/Version:        $version/" packaging/rpm/ctrl-space.spec
+    sed -i "s/version = \".*\";/version = \"$version\";/" flake.nix
     cargo update -q --workspace --offline 2>/dev/null || cargo update -q --workspace
     VERSION="$version" TAG="$tag" NOTES="$notes" ID="$ID" python3 - <<'PY'
 import datetime, html, json, os, re
@@ -86,7 +87,7 @@ if f'version="{version}"' not in text:
     )
     text = text.replace("  <releases>\n", "  <releases>\n" + release, 1)
 # Screenshots as they are at this release.
-text = re.sub(r"(cosmic-ext-applet-ctrl-space/)(?:main|v[0-9.]+)(/data/screenshots)", rf"\g<1>{tag}\2", text)
+text = re.sub(r"(ctrl-space/)(?:main|v[0-9.]+)(/data/screenshots)", rf"\g<1>{tag}\2", text)
 open(path, "w").write(text)
 manifest = f"flatpak/{app}.json"
 data = json.load(open(manifest))
@@ -173,7 +174,7 @@ fi
 owner="$(git remote get-url origin | sed -E 's#.*[:/]([^/]+)/[^/]+(\.git)?$#\1#')"
 say "Done"
 echo "   GitHub release:  made by the \"Debian package\" workflow, with the .deb and CHANGELOG.md's notes:"
-echo "                    https://github.com/danielhanzs/cosmic-ext-applet-ctrl-space/releases/tag/$tag"
+echo "                    https://github.com/danielhanzs/ctrl-space/releases/tag/$tag"
 if [ -n "$open_pr" ] && [ "$branch" = "$open_pr" ]; then
     echo "   Pull request:    the open one from $owner:$branch is updated: give it this version's title."
     echo "                    https://github.com/pop-os/cosmic-flatpak/pulls/$owner"

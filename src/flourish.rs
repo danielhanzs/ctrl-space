@@ -114,7 +114,7 @@ mod tests {
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut taps = Taps::default();
         // Too slow: the first has gone stale by the fifth.
-        assert!(!(0..5).map(|i| taps.tap(at(i * 800))).any(|done| done));
+        assert!(!(0..5).any(|i| taps.tap(at(i * 800))));
         let mut taps = Taps::default();
         assert!(!(0..4).any(|i| taps.tap(at(i * 500))));
         assert!(taps.tap(at(2500)));

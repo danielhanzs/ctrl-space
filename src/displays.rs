@@ -50,7 +50,10 @@ pub async fn list() -> Vec<Display> {
     if let Some(list) = crate::platform::displays::list().await {
         return list;
     }
-    randr(&["list", "--kdl"]).await.map(|kdl| parse(&kdl)).unwrap_or_default()
+    if crate::platform::env().desktop == crate::platform::Desktop::Cosmic {
+        return randr(&["list", "--kdl"]).await.map(|kdl| parse(&kdl)).unwrap_or_default();
+    }
+    Vec::new()
 }
 
 /// On, or (false) off. Turning on one that mirrors makes it a display of

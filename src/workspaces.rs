@@ -160,16 +160,26 @@ struct ThumbFrameData {
     frame_data: ScreencopyFrameData,
     window_id: String,
     pool: Mutex<RawPool>,
-    buffer: WlBuffer,
+    buffer: Mutex<Option<WlBuffer>>,
     size: (u32, u32),
     format: wl_shm::Format,
+}
+
+impl ThumbFrameData {
+    fn destroy_buffer(&self) {
+        if let Ok(mut buf) = self.buffer.lock()
+            && let Some(b) = buf.take()
+        {
+            b.destroy();
+        }
+    }
 }
 
 /// The compositor keeps a pool's memory (a window's worth) as long as a
 /// buffer of it lives: gone with the frame, however that ends.
 impl Drop for ThumbFrameData {
     fn drop(&mut self) {
-        self.buffer.destroy();
+        self.destroy_buffer();
     }
 }
 
@@ -202,6 +212,7 @@ struct State {
     output_name: String,
     output: Option<WlOutput>,
     tx: mpsc::Sender<Event>,
+    running: bool,
     last: Option<bool>,
     last_spaces: Vec<Space>,
     last_windows: Vec<OpenWindow>,
@@ -259,8 +270,11 @@ impl State {
         let tiles = |w: &Workspace| w.tiling.is_some_and(|t| matches!(t, WEnum::Value(TilingState::TilingEnabled)));
         let tiling = self.active().filter(|w| w.tiling.is_some()).map(tiles);
         if let Some(tiling) = tiling.filter(|t| Some(*t) != self.last) {
-            self.last = Some(tiling);
-            _ = futures::executor::block_on(self.tx.send(Event::Tiling(tiling)));
+            match self.tx.try_send(Event::Tiling(tiling)) {
+                Ok(()) => self.last = Some(tiling),
+                Err(_) if self.tx.is_closed() => self.running = false,
+                Err(_) => {}
+            }
         }
         let spaces: Vec<Space> = self
             .here()
@@ -274,8 +288,11 @@ impl State {
             })
             .collect();
         if spaces != self.last_spaces {
-            self.last_spaces = spaces.clone();
-            _ = futures::executor::block_on(self.tx.send(Event::Spaces(spaces)));
+            match self.tx.try_send(Event::Spaces(spaces.clone())) {
+                Ok(()) => self.last_spaces = spaces,
+                Err(_) if self.tx.is_closed() => self.running = false,
+                Err(_) => {}
+            }
         }
     }
 
@@ -295,8 +312,11 @@ impl State {
         // Keep activated window first, then stable order.
         windows.sort_by_key(|w| !w.active);
         if windows != self.last_windows {
-            self.last_windows = windows.clone();
-            _ = futures::executor::block_on(self.tx.send(Event::Windows(windows)));
+            match self.tx.try_send(Event::Windows(windows.clone())) {
+                Ok(()) => self.last_windows = windows,
+                Err(_) if self.tx.is_closed() => self.running = false,
+                Err(_) => {}
+            }
         }
     }
 
@@ -422,7 +442,7 @@ impl State {
 }
 
 /// True only when `fd` is an open Unix domain socket (never touches or closes unrelated FDs).
-fn is_unix_socket(fd: RawFd) -> bool {
+pub(crate) fn is_unix_socket(fd: RawFd) -> bool {
     let mut domain: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `domain` and `len` are valid stack pointers for `getsockopt`.
@@ -449,7 +469,7 @@ pub fn compositor() -> Result<Connection, String> {
         std::env::var("X_PRIVILEGED_WAYLAND_SOCKET")
             .ok()
             .and_then(|fd| fd.parse::<RawFd>().ok())
-            .filter(|&fd| is_unix_socket(fd))
+            .filter(|&fd| fd > 2 && is_unix_socket(fd))
             .map(|fd| unsafe { UnixStream::from_raw_fd(fd) })
             // A copy that closes on exec, the one handed down closed: no
             // program started from here (the widgets, an app launched) gets it.
@@ -484,7 +504,7 @@ fn run(
                 calloop::channel::Event::Msg(Command::ActivateWindow(id)) => state.activate_window(&id),
                 calloop::channel::Event::Msg(Command::CloseWindow(id)) => state.close_window(&id),
                 calloop::channel::Event::Msg(Command::CaptureWindows(ids)) => state.capture_windows(ids),
-                calloop::channel::Event::Closed => {}
+                calloop::channel::Event::Closed => state.running = false,
             }
         })
         .map_err(|err| err.error)?;
@@ -519,13 +539,15 @@ fn run(
         output_name: std::env::var("COSMIC_PANEL_OUTPUT").unwrap_or_default(),
         output: None,
         tx,
+        running: true,
         last: None,
         last_spaces: Vec::new(),
         last_windows: Vec::new(),
     };
-    loop {
+    while state.running {
         event_loop.dispatch(None, &mut state)?;
     }
+    Ok(())
 }
 
 impl ShmHandler for State {
@@ -637,7 +659,7 @@ impl ScreencopyHandler for State {
                 frame_data: ScreencopyFrameData::default(),
                 window_id: sdata.window_id.clone(),
                 pool: Mutex::new(pool),
-                buffer: wl_buffer.clone(),
+                buffer: Mutex::new(Some(wl_buffer.clone())),
                 size: (width, height),
                 format,
             },
@@ -659,7 +681,7 @@ impl ScreencopyHandler for State {
     ) {
         let Some(data) = capture_frame.data::<ThumbFrameData>() else { return };
         let window_id = data.window_id.clone();
-        data.buffer.destroy();
+        data.destroy_buffer();
         self.captured(&window_id);
         let (w, h) = data.size;
         let format = data.format;
@@ -672,14 +694,24 @@ impl ScreencopyHandler for State {
             }
             bytes[..expected].to_vec()
         };
-        let mut tx = self.tx.clone();
-        // Downscale off the Wayland dispatch thread so we never stall events.
-        std::thread::spawn(move || {
-            let thumb = build_thumbnail(window_id, w, h, format, raw);
-            if let Some(thumb) = thumb {
-                _ = futures::executor::block_on(tx.send(Event::WindowThumb(thumb)));
-            }
-        });
+        // Downscale on a single shared worker thread instead of spawning an OS thread per frame.
+        type ThumbJob = (String, u32, u32, wl_shm::Format, Vec<u8>, mpsc::Sender<Event>);
+        static THUMB_TX: std::sync::LazyLock<std::sync::mpsc::SyncSender<ThumbJob>> =
+            std::sync::LazyLock::new(|| {
+                let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<ThumbJob>(8);
+                std::thread::Builder::new()
+                    .name("ws-thumbs".into())
+                    .spawn(move || {
+                        while let Ok((id, w, h, fmt, raw, mut tx)) = job_rx.recv() {
+                            if let Some(thumb) = build_thumbnail(id, w, h, fmt, raw) {
+                                _ = futures::executor::block_on(tx.send(Event::WindowThumb(thumb)));
+                            }
+                        }
+                    })
+                    .ok();
+                job_tx
+            });
+        _ = THUMB_TX.try_send((window_id, w, h, format, raw, self.tx.clone()));
     }
 
     fn failed(
@@ -690,7 +722,7 @@ impl ScreencopyHandler for State {
         _: WEnum<FailureReason>,
     ) {
         if let Some(data) = capture_frame.data::<ThumbFrameData>() {
-            data.buffer.destroy();
+            data.destroy_buffer();
             self.captured(&data.window_id);
         }
     }
@@ -701,7 +733,7 @@ fn build_thumbnail(id: String, w: u32, h: u32, format: wl_shm::Format, mut raw: 
     let swap_rb = matches!(format, wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888);
     let opaque = matches!(format, wl_shm::Format::Xbgr8888 | wl_shm::Format::Xrgb8888);
     if swap_rb || opaque {
-        for px in raw.chunks_exact_mut(4) {
+        for px in raw.as_chunks_mut::<4>().0 {
             if swap_rb {
                 px.swap(0, 2);
             }
@@ -739,7 +771,12 @@ impl OutputHandler for State {
 
     fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
 
-    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, output: WlOutput) {
+        if self.output.as_ref() == Some(&output) {
+            self.output = None;
+            self.report();
+        }
+    }
 }
 
 impl ProvidesRegistryState for State {
@@ -752,7 +789,9 @@ impl ProvidesRegistryState for State {
 
 impl KeyboardLayoutHandler for State {
     fn group(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlKeyboard, _: &ZcosmicKeyboardLayoutV1, group: u32) {
-        _ = futures::executor::block_on(self.tx.send(Event::Layout(group as usize)));
+        if self.tx.try_send(Event::Layout(group as usize)).is_err() && self.tx.is_closed() {
+            self.running = false;
+        }
     }
 }
 

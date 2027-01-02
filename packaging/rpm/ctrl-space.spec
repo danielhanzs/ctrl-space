@@ -2,7 +2,7 @@
 %define bin_name cosmic-ext-applet-ctrl-space
 
 Name:           ctrl-space
-Version:        2.5.2
+Version:        2.5.3
 Release:        1%{?dist}
 Summary:        Control center for COSMIC and standalone Wayland desktops
 License:        GPL-3.0-only
@@ -11,8 +11,11 @@ Source0:        https://github.com/danielhanzs/ctrl-space/archive/refs/tags/v%{v
 
 BuildRequires:  cargo
 BuildRequires:  rust >= 1.93
+BuildRequires:  gcc
+BuildRequires:  git
 BuildRequires:  pkgconfig(xkbcommon)
 BuildRequires:  pkgconfig(wayland-client)
+Requires:       vulkan-loader
 
 %description
 Ctrl Space provides quick toggles, sliders, calendar, weather, notifications,

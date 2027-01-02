@@ -57,7 +57,7 @@ fn choose(players: &[(&str, bool)], chosen: Option<&str>) -> Option<usize> {
         .iter()
         .position(|(bus, _)| Some(*bus) == chosen)
         .or_else(|| players.iter().position(|(_, playing)| *playing))
-        .or((!players.is_empty()).then_some(0))
+        .or_else(|| (!players.is_empty()).then_some(0))
 }
 
 impl Media {
@@ -80,7 +80,7 @@ async fn props(conn: &zbus::Connection, bus: &str) -> zbus::Result<HashMap<Strin
     let reply = conn
         .call_method(Some(bus), PATH, Some("org.freedesktop.DBus.Properties"), "GetAll", &(PLAYER,))
         .await?;
-    Ok(reply.body().deserialize()?)
+    reply.body().deserialize()
 }
 
 pub async fn read(chosen: Option<String>, art_wanted: bool) -> Option<Media> {
@@ -193,13 +193,27 @@ async fn art(url: &str) -> Option<image::Handle> {
         let read = read_cover(percent_decoded(path));
         tokio::time::timeout(std::time::Duration::from_secs(3), read).await.ok()??
     } else if url.starts_with("https://") {
-        tokio::fs::read(download(url).await?).await.ok()?
+        let path = download(url).await?;
+        tokio::task::spawn_blocking(move || crate::config::read_regular_bounded(&path, MAX_COVER).ok())
+            .await
+            .ok()??
     } else {
         return None;
     };
 
+    // In Flatpak `file://` has no local metadata stamp: hash the raw bytes
+    // so MPRIS play/pause/seek bursts skip image decoding & resizing on hit.
+    let cache_stamp = stamp.unwrap_or_else(|| (bytes.len() as u64, u128::from(fnv1a(&bytes))));
+    let cache_key = (url.to_string(), Some(cache_stamp));
+    if stamp.is_none()
+        && let Some((cached_key, handle)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && *cached_key == cache_key
+    {
+        return Some(handle.clone());
+    }
+
     let handle = tokio::task::spawn_blocking(move || {
-        let img = ::image::load_from_memory(&bytes).ok()?;
+        let img = crate::clipboard::decode_image_bounded(&bytes)?;
         let small = img.thumbnail(COVER_SIZE, COVER_SIZE).into_rgba8();
         let (w, h) = small.dimensions();
         Some(image::Handle::from_rgba(w, h, small.into_raw()))
@@ -207,9 +221,7 @@ async fn art(url: &str) -> Option<image::Handle> {
     .await
     .ok()??;
 
-    if let Some(st) = stamp {
-        *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(((url.to_string(), Some(st)), handle.clone()));
-    }
+    *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((cache_key, handle.clone()));
     Some(handle)
 }
 
@@ -222,6 +234,7 @@ async fn read_cover(path: PathBuf) -> Option<Vec<u8>> {
             .args(["-c", "test -f \"$1\" && head -c \"$2\" -- \"$1\"", "sh"])
             .arg(&path)
             .arg((MAX_COVER + 1).to_string())
+            .kill_on_drop(true)
             .output()
             .await
             .ok()?;
@@ -252,11 +265,12 @@ async fn read_cover(path: PathBuf) -> Option<Vec<u8>> {
 /// An HTTPS cover, downloaded once into the cache.
 async fn download(url: &str) -> Option<PathBuf> {
     let dir = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?
         .join(crate::APP_ID);
     let file = dir.join(format!("{:016x}", fnv1a(url.as_bytes())));
-    if file.exists() {
+    if tokio::fs::try_exists(&file).await.unwrap_or(false) {
         return Some(file);
     }
     tokio::fs::create_dir_all(&dir).await.ok()?;

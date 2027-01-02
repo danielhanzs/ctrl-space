@@ -164,6 +164,7 @@ impl<Message, Theme, Renderer: renderer::Renderer> Widget<Message, Theme, Render
     ) {
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => SHIFT.set(modifiers.shift()),
+            Event::Window(iced::window::Event::Unfocused) => SHIFT.set(false),
             // This is the scrolling's own layout: its content is its child.
             Event::Mouse(mouse::Event::WheelScrolled { .. }) => {
                 PAGE_SCROLLS.set(layout.children().next().is_some_and(|page| page.bounds().height > layout.bounds().height + 0.5));
@@ -177,9 +178,10 @@ impl<Message, Theme, Renderer: renderer::Renderer> Widget<Message, Theme, Render
         }
         self.0.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
         // Space presses the focused button, as Enter does: libcosmic's
-        // buttons know only Enter. Not when a text field typed it.
+        // buttons know only Enter. Not when a text field typed it or modifiers are held.
         if let Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, location, repeat, .. }) = event
             && c == " "
+            && modifiers.is_empty()
             && !shell.is_event_captured()
         {
             let enter = keyboard::Key::Named(keyboard::key::Named::Enter);

@@ -22,26 +22,97 @@ pub fn command(program: &str) -> tokio::process::Command {
     }
 }
 
+/// A detached host program that outlives Ctrl Space even inside Flatpak.
+fn detached_command(program: &str) -> tokio::process::Command {
+    if in_flatpak() {
+        let mut command = tokio::process::Command::new("flatpak-spawn");
+        command.args(["--host", program]);
+        command
+    } else {
+        tokio::process::Command::new(program)
+    }
+}
+
+const MAX_STDOUT: u64 = 8 * 1024 * 1024;
+const MAX_STDERR: u64 = 256 * 1024;
+
 /// Runs a host program to its end, at most `secs` seconds (then it's
 /// ended): what it printed, or what went wrong (its error output).
 pub async fn output(program: &str, args: &[&str], secs: u64) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+
     // A shell's script is the user's own command (a script card's, a
     // tile's): it may hold a token, so it stays out of the journal. As
     // may an address asked of curl ("user:password@", "?token=").
     let shown = if matches!(program, "sh" | "curl") { "…".to_string() } else { args.join(" ") };
-    let run = command(program).args(args).kill_on_drop(true).output();
-    match tokio::time::timeout(std::time::Duration::from_secs(secs), run).await {
-        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Ok(Ok(out)) => {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let mut child = match command(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => return Err(format!("{program}: {err}")),
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let collect = async {
+        let mut read_stdout = Box::pin(async {
+            let mut buf = Vec::new();
+            if let Some(out) = stdout {
+                out.take(MAX_STDOUT + 1).read_to_end(&mut buf).await.map_err(|e| format!("{program}: {e}"))?;
+            }
+            Ok::<Vec<u8>, String>(buf)
+        });
+        let mut read_stderr = Box::pin(async {
+            let mut buf = Vec::new();
+            if let Some(err) = stderr {
+                err.take(MAX_STDERR).read_to_end(&mut buf).await.map_err(|e| format!("{program}: {e}"))?;
+            }
+            Ok::<Vec<u8>, String>(buf)
+        });
+        let (out_buf, err_buf) = tokio::select! {
+            res = &mut read_stdout => {
+                let out_buf = res?;
+                if out_buf.len() as u64 > MAX_STDOUT {
+                    _ = child.kill().await;
+                    _ = child.wait().await;
+                    tracing::warn!("{program} {shown}: output exceeded {MAX_STDOUT} bytes");
+                    return Err(format!("{program}: output too large"));
+                }
+                let err_buf = read_stderr.await?;
+                (out_buf, err_buf)
+            }
+            res = &mut read_stderr => {
+                let err_buf = res?;
+                let out_buf = read_stdout.await?;
+                if out_buf.len() as u64 > MAX_STDOUT {
+                    _ = child.kill().await;
+                    _ = child.wait().await;
+                    tracing::warn!("{program} {shown}: output exceeded {MAX_STDOUT} bytes");
+                    return Err(format!("{program}: output too large"));
+                }
+                (out_buf, err_buf)
+            }
+        };
+        let status = child.wait().await.map_err(|e| format!("{program}: {e}"))?;
+        if status.success() {
+            Ok(String::from_utf8_lossy(&out_buf).into_owned())
+        } else {
+            let err = String::from_utf8_lossy(&err_buf).trim().to_string();
             // Silent failures ("not found" from `command -v`) are answers.
             if !err.is_empty() {
                 tracing::warn!("{program} {shown}: {err}");
             }
             Err(err)
         }
-        Ok(Err(err)) => Err(format!("{program}: {err}")),
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), collect).await {
+        Ok(res) => res,
         Err(_) => {
+            _ = child.kill().await;
+            _ = child.wait().await;
             tracing::warn!("{program} {shown}: no answer in {secs} s");
             Err(format!("{program}: no answer"))
         }
@@ -104,7 +175,9 @@ pub fn open_path(path: &str) -> bool {
         tracing::warn!("refused to open unsafe local path");
         return false;
     }
-    spawn("xdg-open", &["--", path]);
+    // `safe_local_path` guarantees a leading `/`, so `path` cannot be parsed as an option
+    // (standard `xdg-open` rejects `--` as an unexpected option).
+    spawn("xdg-open", &[path]);
     true
 }
 
@@ -122,8 +195,22 @@ pub fn blocking(program: &str) -> std::process::Command {
 
 /// Starts a host program and leaves it be.
 pub fn spawn(program: &str, args: &[&str]) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let mut cmd = detached_command(program);
+        cmd.args(args);
+        match cmd.spawn() {
+            // Reaped asynchronously by Tokio's child watcher without keeping an OS thread per app.
+            Ok(mut child) => {
+                handle.spawn(async move {
+                    _ = child.wait().await;
+                });
+            }
+            Err(err) => tracing::warn!("cannot run {program}: {err}"),
+        }
+        return;
+    }
     match blocking(program).args(args).spawn() {
-        // Reaped by a thread, not left a zombie.
+        // Reaped by a thread when outside a Tokio runtime, not left a zombie.
         Ok(mut child) => {
             std::thread::spawn(move || child.wait());
         }
@@ -138,7 +225,10 @@ pub fn config_dir() -> Option<PathBuf> {
     if in_flatpak() {
         return home.map(|h| h.join(".config"));
     }
-    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| home.map(|h| h.join(".config")))
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".config")))
 }
 
 #[cfg(test)]

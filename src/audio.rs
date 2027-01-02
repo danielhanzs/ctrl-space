@@ -55,7 +55,14 @@ fn headphones(sink: &serde_json::Value) -> bool {
 }
 
 async fn run(program: &str, args: &[&str]) -> Option<String> {
-    let out = crate::host::command(program).args(args).output().await.ok()?;
+    let fut = crate::host::command(program)
+        .args(args)
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(4), fut)
+        .await
+        .ok()?
+        .ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
@@ -106,69 +113,73 @@ pub async fn read_panel() -> (f32, bool, f32, bool, Vec<String>) {
 }
 
 pub async fn read() -> Audio {
-    let (sink, source, sinks, default, outputs, sources, default_source, sink_inputs) = tokio::join!(
-        run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]),
-        run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"]),
-        run("pactl", &["-f", "json", "list", "sinks"]),
-        run("pactl", &["get-default-sink"]),
-        run("pactl", &["-f", "json", "list", "source-outputs"]),
-        run("pactl", &["-f", "json", "list", "sources"]),
-        run("pactl", &["get-default-source"]),
-        run("pactl", &["-f", "json", "list", "sink-inputs"]),
+    let (info, list) = tokio::join!(
+        run("pactl", &["-f", "json", "info"]),
+        run("pactl", &["-f", "json", "list"]),
     );
     // Parse PipeWire/PulseAudio JSON off SingleThreadExecutor so bursts never hitch UI frames.
-    tokio::task::spawn_blocking(move || {
-        let (volume, muted) = sink.as_deref().and_then(parse_volume).unwrap_or((0.0, true));
-        let (mic_volume, mic_muted) = source.as_deref().and_then(parse_volume).unwrap_or((0.0, true));
-        let default = default.unwrap_or_default();
-        let json = |text: Option<String>| -> Vec<serde_json::Value> {
-            text.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let parsed = tokio::task::spawn_blocking(move || {
+        let info_val: serde_json::Value = info.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let list_val: serde_json::Value = list.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let default_sink = info_val["default_sink_name"].as_str().unwrap_or_default().trim().to_string();
+        let default_source = info_val["default_source_name"].as_str().unwrap_or_default().trim().to_string();
+        let arr = |key: &str| list_val[key].as_array().cloned().unwrap_or_default();
+        let sinks = arr("sinks");
+        let sources = arr("sources");
+        let sink_inputs = arr("sink_inputs");
+        let source_outputs = arr("source_outputs");
+        let pa_volume = |obj: &serde_json::Value| -> Option<(f32, bool)> {
+            let max_raw = obj["volume"]
+                .as_object()?
+                .values()
+                .filter_map(|c| c["value"].as_u64())
+                .max()?;
+            Some((max_raw as f32 / 65536.0, obj["mute"].as_bool().unwrap_or(false)))
         };
-        let outputs_list = json(sinks)
+        let sink_vol = sinks.iter().find(|s| s["name"].as_str() == Some(default_sink.as_str())).and_then(pa_volume);
+        let source_vol = sources.iter().find(|s| s["name"].as_str() == Some(default_source.as_str())).and_then(pa_volume);
+        let outputs_list = sinks
             .iter()
             .filter_map(|sink| {
                 let name = sink["name"].as_str()?.to_string();
                 Some(Output {
-                    default: name == default.trim(),
+                    default: name == default_sink,
                     description: label(sink, &name),
                     headphones: headphones(sink),
                     name,
                 })
             })
             .collect();
-        let mut recording: Vec<String> = json(outputs)
+        let mut recording: Vec<String> = source_outputs
             .iter()
             .filter(|o| o["properties"]["stream.monitor"].as_str() != Some("true"))
             .filter_map(|o| o["properties"]["application.name"].as_str().map(str::to_string))
             .collect();
         recording.sort();
         recording.dedup();
-        let default_source = default_source.unwrap_or_default();
-        let inputs = json(sources)
+        let inputs = sources
             .iter()
             .filter(|s| s["properties"]["device.class"].as_str() != Some("monitor"))
             .filter_map(|s| {
                 let name = s["name"].as_str()?.to_string();
                 Some(Output {
-                    default: name == default_source.trim(),
+                    default: name == default_source,
                     description: label(s, &name),
                     headphones: false,
                     name,
                 })
             })
             .collect();
-        let streams = json(sink_inputs)
+        let streams = sink_inputs
             .iter()
             .filter_map(|s| {
                 let props = &s["properties"];
-                let app = props["application.name"].as_str().or(props["media.name"].as_str())?.to_string();
-                // The loudest channel, as a 0..1 level.
+                let app = props["application.name"].as_str().or_else(|| props["media.name"].as_str())?.to_string();
                 let volume = s["volume"]
                     .as_object()?
                     .values()
-                    .filter_map(|c| c["value_percent"].as_str()?.trim_end_matches('%').parse::<f32>().ok())
-                    .fold(0.0, f32::max)
-                    / 100.0;
+                    .filter_map(|c| c["value"].as_u64().map(|v| v as f32 / 65536.0))
+                    .fold(0.0, f32::max);
                 Some(Stream {
                     index: s["index"].as_u64()? as u32,
                     icon: props["application.icon_name"].as_str().unwrap_or("audio-x-generic").to_string(),
@@ -178,10 +189,29 @@ pub async fn read() -> Audio {
                 })
             })
             .collect();
-        Audio { volume, muted, mic_muted, mic_volume, outputs: outputs_list, inputs, streams, recording }
+        (sink_vol, source_vol, outputs_list, inputs, streams, recording)
     })
-    .await
-    .unwrap_or_default()
+    .await;
+    let Ok((sink_vol, source_vol, outputs_list, inputs, streams, recording)) = parsed else {
+        return Audio::default();
+    };
+    let (volume, muted) = match sink_vol {
+        Some(v) => v,
+        None => run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"])
+            .await
+            .as_deref()
+            .and_then(parse_volume)
+            .unwrap_or((0.0, true)),
+    };
+    let (mic_volume, mic_muted) = match source_vol {
+        Some(v) => v,
+        None => run("wpctl", &["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            .await
+            .as_deref()
+            .and_then(parse_volume)
+            .unwrap_or((0.0, true)),
+    };
+    Audio { volume, muted, mic_muted, mic_volume, outputs: outputs_list, inputs, streams, recording }
 }
 
 pub async fn set_stream_volume(index: u32, level: f32) {
@@ -359,8 +389,8 @@ pub fn changes() -> Subscription<()> {
                 if let Ok(mut child) = child {
                     let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped")).lines();
                     while let Ok(Some(line)) = lines.next_line().await {
-                        if !line.contains("client") {
-                            _ = out.send(()).await;
+                        if !line.contains("client") && out.send(()).await.is_err() {
+                            return;
                         }
                     }
                 }
@@ -369,6 +399,92 @@ pub fn changes() -> Subscription<()> {
             }
         })
     })
+}
+
+/// Apps with a camera open: directly, as /proc shows, or through PipeWire
+/// (the camera portal), where PipeWire holds the device for them.
+pub async fn camera() -> Vec<String> {
+    let holders = if crate::host::in_flatpak() {
+        host_camera_holders().await
+    } else {
+        tokio::task::spawn_blocking(camera_holders).await.unwrap_or_default()
+    };
+    let mut apps: Vec<String> = holders
+        .iter()
+        .filter(|name| !matches!(name.as_str(), "pipewire" | "wireplumber"))
+        .cloned()
+        .collect();
+    if holders.len() != apps.len() {
+        apps.extend(pipewire_camera_users().await);
+    }
+    apps.sort();
+    apps.dedup();
+    apps
+}
+
+/// The same, asked of the host: a sandbox sees only its own processes.
+async fn host_camera_holders() -> Vec<String> {
+    // One find over all fds, not a process per process; then the names.
+    const SCRIPT: &str = "find /proc/[0-9]*/fd -lname '/dev/video*' 2>/dev/null | cut -d/ -f3 | sort -u | while read p; do cat /proc/$p/comm 2>/dev/null; done; true";
+    run("sh", &["-c", SCRIPT])
+        .await
+        .map(|out| out.lines().map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+/// Names of this user's processes holding a /dev/video* open.
+fn camera_holders() -> Vec<String> {
+    // Skip walking /proc/<pid>/fd entirely when no video device exists.
+    let has_video = std::fs::read_dir("/dev").is_ok_and(|entries| {
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("video")))
+    });
+    if !has_video {
+        return Vec::new();
+    }
+    let Ok(procs) = std::fs::read_dir("/proc") else { return Vec::new() };
+    procs
+        .flatten()
+        .filter(|p| p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+        .filter(|p| {
+            std::fs::read_dir(p.path().join("fd")).is_ok_and(|fds| {
+                fds.flatten().any(|fd| {
+                    std::fs::read_link(fd.path())
+                        .is_ok_and(|t| t.to_string_lossy().starts_with("/dev/video"))
+                })
+            })
+        })
+        .filter_map(|p| std::fs::read_to_string(p.path().join("comm")).ok())
+        .map(|name| name.trim().to_string())
+        .collect()
+}
+
+/// Streams linked, and running, from a camera node.
+async fn pipewire_camera_users() -> Vec<String> {
+    let Some(dump) = run("pw-dump", &[]).await else { return Vec::new() };
+    // pw-dump can be several megabytes: parse off the UI SingleThreadExecutor.
+    tokio::task::spawn_blocking(move || {
+        let objects: Vec<serde_json::Value> = serde_json::from_str(&dump).unwrap_or_default();
+        let cameras: Vec<u64> = objects
+            .iter()
+            .filter(|o| o["info"]["props"]["media.class"] == "Video/Source")
+            .filter_map(|o| o["id"].as_u64())
+            .collect();
+        objects
+            .iter()
+            .filter(|o| o["type"] == "PipeWire:Interface:Link" && o["info"]["state"] == "active")
+            .filter(|o| o["info"]["output-node-id"].as_u64().is_some_and(|id| cameras.contains(&id)))
+            .filter_map(|link| {
+                let input = link["info"]["input-node-id"].as_u64()?;
+                let node = objects.iter().find(|o| o["id"].as_u64() == Some(input))?;
+                let p = &node["info"]["props"];
+                p["application.name"].as_str().or_else(|| p["node.name"].as_str()).map(str::to_string)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -423,7 +539,7 @@ Card #57
 \tName: bluez_card.AA_BB_CC_DD_EE_FF
 \tDriver: module-bluez5-device.c
 \tProperties:
-\t\tapi.bluez5.address = \"AA:BB:CC:DD:EE:FF\"
+\t\tapi.bluez5.address = \"AA:BB:CC:DD:EE_FF\"
 \tProfiles:
 \t\toff: Off (sinks: 0, sources: 0, priority: 0, available: yes)
 \t\ta2dp-sink-sbc: High Fidelity Playback (A2DP Sink, codec SBC) (sinks: 1, sources: 0, priority: 18, available: yes)
@@ -472,90 +588,4 @@ Card #60
             ["set-volume", "-l", "1.50", "@DEFAULT_AUDIO_SOURCE@", "1.50"]
         );
     }
-}
-
-/// Apps with a camera open: directly, as /proc shows, or through PipeWire
-/// (the camera portal), where PipeWire holds the device for them.
-pub async fn camera() -> Vec<String> {
-    let holders = if crate::host::in_flatpak() {
-        host_camera_holders().await
-    } else {
-        tokio::task::spawn_blocking(camera_holders).await.unwrap_or_default()
-    };
-    let mut apps: Vec<String> = holders
-        .iter()
-        .filter(|name| !matches!(name.as_str(), "pipewire" | "wireplumber"))
-        .cloned()
-        .collect();
-    if holders.len() != apps.len() {
-        apps.extend(pipewire_camera_users().await);
-    }
-    apps.sort();
-    apps.dedup();
-    apps
-}
-
-/// The same, asked of the host: a sandbox sees only its own processes.
-async fn host_camera_holders() -> Vec<String> {
-    // One find over all fds, not a process per process; then the names.
-    const SCRIPT: &str = "find /proc/[0-9]*/fd -lname '/dev/video*' 2>/dev/null | cut -d/ -f3 | sort -u | while read p; do cat /proc/$p/comm; done";
-    run("sh", &["-c", SCRIPT])
-        .await
-        .map(|out| out.lines().map(str::to_string).collect())
-        .unwrap_or_default()
-}
-
-/// Names of this user's processes holding a /dev/video* open.
-fn camera_holders() -> Vec<String> {
-    // Skip walking /proc/<pid>/fd entirely when no video device exists.
-    let has_video = std::fs::read_dir("/dev").is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("video")))
-    });
-    if !has_video {
-        return Vec::new();
-    }
-    let Ok(procs) = std::fs::read_dir("/proc") else { return Vec::new() };
-    procs
-        .flatten()
-        .filter(|p| p.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
-        .filter(|p| {
-            std::fs::read_dir(p.path().join("fd")).is_ok_and(|fds| {
-                fds.flatten().any(|fd| {
-                    std::fs::read_link(fd.path())
-                        .is_ok_and(|t| t.to_string_lossy().starts_with("/dev/video"))
-                })
-            })
-        })
-        .filter_map(|p| std::fs::read_to_string(p.path().join("comm")).ok())
-        .map(|name| name.trim().to_string())
-        .collect()
-}
-
-/// Streams linked, and running, from a camera node.
-async fn pipewire_camera_users() -> Vec<String> {
-    let Some(dump) = run("pw-dump", &[]).await else { return Vec::new() };
-    // pw-dump can be several megabytes: parse off the UI SingleThreadExecutor.
-    tokio::task::spawn_blocking(move || {
-        let objects: Vec<serde_json::Value> = serde_json::from_str(&dump).unwrap_or_default();
-        let cameras: Vec<u64> = objects
-            .iter()
-            .filter(|o| o["info"]["props"]["media.class"] == "Video/Source")
-            .filter_map(|o| o["id"].as_u64())
-            .collect();
-        objects
-            .iter()
-            .filter(|o| o["type"] == "PipeWire:Interface:Link" && o["info"]["state"] == "active")
-            .filter(|o| o["info"]["output-node-id"].as_u64().is_some_and(|id| cameras.contains(&id)))
-            .filter_map(|link| {
-                let input = link["info"]["input-node-id"].as_u64()?;
-                let node = objects.iter().find(|o| o["id"].as_u64() == Some(input))?;
-                let p = &node["info"]["props"];
-                p["application.name"].as_str().or(p["node.name"].as_str()).map(str::to_string)
-            })
-            .collect()
-    })
-    .await
-    .unwrap_or_default()
 }

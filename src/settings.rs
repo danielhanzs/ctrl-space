@@ -225,6 +225,7 @@ pub enum Message {
     PanelDragOver(usize),
     PanelDragOut(usize),
     PanelDragEnd,
+    CancelDrag,
     ShowTile(Tile, bool),
     ResetTiles,
     /// The user's own tiles: one opened to change (none: a new one), its
@@ -286,6 +287,9 @@ pub enum Message {
     /// settings only; or not at all.
     ImportConfirm(bool),
     ImportCancel,
+    ResetAsk,
+    ResetConfirm,
+    ResetCancel,
     /// Which category tab and filter text are active in the Popup / Desktop card pickers.
     CardCategory(CardCategory),
     CardFilter(String),
@@ -443,6 +447,7 @@ pub struct Settings {
     /// A file read that has commands: nothing of it written until the
     /// user, shown them, says so.
     importing: Option<Importing>,
+    reset_confirm: bool,
     /// What's searched for, and the settings found (their places in
     /// `INDEX`): listed in place of the page while there's something typed.
     search: String,
@@ -513,7 +518,7 @@ impl Settings {
         let display = output
             .and_then(|name| self.displays.iter().find(|d| d.name == name && d.enabled))
             .or_else(|| crate::displays::primary(&self.displays));
-        let name = output.or(display.map(|d| d.name.as_str())).unwrap_or_default();
+        let name = output.or_else(|| display.map(|d| d.name.as_str())).unwrap_or_default();
         let insets = self.panel_insets.iter().find(|(n, _)| n == name).map(|(_, i)| *i).unwrap_or_default();
         (display.and_then(|d| d.logical_size()).unwrap_or((1920, 1080)), insets)
     }
@@ -1255,7 +1260,7 @@ impl Settings {
                     .add_maybe((!monitor_labels.is_empty()).then(|| {
                         settings::item::builder(T.desktop_monitor).control(widget::dropdown(monitor_labels, Some(chosen_mon), move |idx| {
                             let chosen = monitor_choices.get(idx).cloned();
-                            let (scr, insets) = monitor_geoms.get(idx).copied().unwrap_or(((1920, 1080), widgets::SafeInsets::default()));
+                            let (scr, insets) = monitor_geoms.get(idx).copied().unwrap_or_else(|| ((1920, 1080), widgets::SafeInsets::default()));
                             set(move |p| p.set_stack_output(sid, chosen.clone(), scr, insets))
                         }))
                     }));
@@ -1874,7 +1879,12 @@ impl Settings {
             return section
                 .add(field(T.name, "", form.name.clone(), Box::new(|v| Message::ScriptForm(|c| &mut c.name, v))))
                 .add(field(T.command, "~/bin/disk-card.sh", form.command.clone(), Box::new(|v| Message::ScriptForm(|c| &mut c.command, v))))
-                .add(field(T.script_interval, "60", form.interval_secs.to_string(), Box::new(Message::ScriptInterval)))
+                .add(field(
+                    T.script_interval,
+                    "60",
+                    if form.interval_secs == 0 { String::new() } else { form.interval_secs.to_string() },
+                    Box::new(Message::ScriptInterval),
+                ))
                 .add(buttons)
                 .add(text::caption(example).font(cosmic::font::mono()))
                 .into();
@@ -2036,7 +2046,7 @@ impl Settings {
     /// title, as COSMIC Settings has it.
     fn sub_page(&self, sub: Sub) -> Element<'_, Message> {
         let title = sub.title();
-        let above = sub.up().map_or(self.page().title(), Sub::title);
+        let above = sub.up().map_or_else(|| self.page().title(), Sub::title);
         let back = button::custom(
             widget::Row::new()
                 .spacing(4)
@@ -2050,6 +2060,20 @@ impl Settings {
         let header = widget::Column::new().spacing(6).push(back).push(text::title3(title));
         let mut column = vec![header.into()];
         match sub {
+            Sub::Card(Section::Status) => {
+                column.push(text::caption(T.card_status_hint).into());
+                column.push(
+                    settings::section()
+                        .add(settings::item(T.status_user, switch(self.prefs.status_user, |p, on| p.status_user = on)))
+                        .add(settings::item(T.status_battery, switch(self.prefs.status_battery, |p, on| p.status_battery = on)))
+                        .add(settings::item(
+                            T.status_system_settings,
+                            switch(self.prefs.status_system_settings, |p, on| p.status_system_settings = on),
+                        ))
+                        .add(settings::item(T.status_power, switch(self.prefs.status_power, |p, on| p.status_power = on)))
+                        .into(),
+                );
+            }
             Sub::Card(Section::Weather) => {
                 column.push(text::caption(T.weather_hint).into());
                 column.extend(self.weather());
@@ -3133,6 +3157,39 @@ impl Settings {
             }
             None => {}
         }
+        let (shared_cfg, private_cfg) = crate::config::config_paths();
+        let mut locations = widget::Column::new()
+            .spacing(6)
+            .push(text::body(T.config_locations))
+            .push(text::caption(T.config_locations_hint));
+        if let Some(path) = shared_cfg {
+            locations = locations.push(
+                text::caption(format!("COSMIC: {}", path.display()))
+                    .font(iced::Font::MONOSPACE)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            );
+        }
+        if let Some(path) = private_cfg {
+            locations = locations.push(
+                text::caption(format!("Private: {}", path.display()))
+                    .font(iced::Font::MONOSPACE)
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            );
+        }
+        let reset_block: Element<'_, Message> = if self.reset_confirm {
+            widget::Column::new()
+                .spacing(6)
+                .push(text::body(T.reset_settings_confirm))
+                .push(
+                    widget::Row::new()
+                        .spacing(8)
+                        .push(button::destructive(T.reset_settings).on_press(Message::ResetConfirm))
+                        .push(button::standard(T.cancel).on_press(Message::ResetCancel)),
+                )
+                .into()
+        } else {
+            button::destructive(T.reset_settings).on_press(Message::ResetAsk).into()
+        };
         let mut support = settings::section().title(T.support);
         for (name, url) in SUPPORT {
             support = support.add(widget::list::button(link(name)).on_press(Message::OpenUrl(url.to_string())));
@@ -3156,7 +3213,7 @@ impl Settings {
                 .add(settings::item(T.license, text::body("GPL-3.0")))
                 .into(),
             section.into(),
-            settings::section().add(transfer).into(),
+            settings::section().add(transfer).add(locations).add(reset_block).into(),
             support.into(),
             text::caption(T.trademark).into(),
         ])
@@ -3225,6 +3282,7 @@ impl Application for Settings {
             script_form: None,
             transfer: None,
             importing: None,
+            reset_confirm: false,
             search: String::new(),
             search_id: widget::Id::unique(),
             found: Vec::new(),
@@ -3459,6 +3517,7 @@ impl Application for Settings {
                         custom.retain(|c| c.id != form.id);
                         p.tiles.retain(|t| *t != Tile::Custom(form.id));
                         p.small.retain(|t| *t != Tile::Custom(form.id));
+                        p.panel_tiles.retain(|(t, _)| *t != Tile::Custom(form.id));
                     });
                 }
             }
@@ -3505,8 +3564,14 @@ impl Application for Settings {
                         scripts.retain(|c| c.id != form.id);
                         p.sections.retain(|s| *s != Section::Script(form.id));
                         p.placement.retain(|(s, _)| *s != Section::Script(form.id));
-                        // Off the desktop and saved popup layouts too: its id may be the next script's.
+                        // Off the desktop, widget profiles, and saved popup layouts too: its id may be the next script's.
                         p.unpin_card(Section::Script(form.id));
+                        for profile in &mut p.widget_profiles {
+                            for stack in &mut profile.stacks {
+                                stack.cards.retain(|c| *c != Section::Script(form.id));
+                            }
+                            profile.stacks.retain(|s| !s.cards.is_empty());
+                        }
                         crate::profiles::prune_script(&mut p.popup_layouts, form.id);
                     });
                 }
@@ -3580,6 +3645,19 @@ impl Application for Settings {
                 }
             },
             Message::ImportCancel => self.importing = None,
+            Message::ResetAsk => self.reset_confirm = true,
+            Message::ResetCancel => self.reset_confirm = false,
+            Message::ResetConfirm => {
+                self.reset_confirm = false;
+                let defaults = Prefs::default();
+                defaults.save();
+                self.prefs = defaults;
+                self.custom_form = None;
+                self.script_form = None;
+                self.scene_form = None;
+                self.city_input.clear();
+                self.drafts();
+            }
             Message::ImportConfirm(all) => {
                 let Some(Importing { file, prefs, tiles, scripts, .. }) = self.importing.take() else { return Task::none() };
                 match crate::config::replace(prefs, all.then_some((tiles.as_slice(), scripts.as_slice()))) {
@@ -3635,7 +3713,9 @@ impl Application for Settings {
             Message::Suggestions(found) => self.suggestions = found,
             Message::KdeConnect(found) => self.kdeconnect = found,
             Message::Displays(found) => {
-                self.panel_insets = found.iter().map(|d| (d.name.clone(), widgets::read_panel_insets(&d.name))).collect();
+                let panels = cosmic::applet::cosmic_panel_config::CosmicPanelContainerConfig::load()
+                    .unwrap_or_else(|(_, partial)| partial);
+                self.panel_insets = found.iter().map(|d| (d.name.clone(), widgets::panel_insets_from(&panels, &d.name))).collect();
                 self.displays = found;
                 if self
                     .pin_target_output
@@ -3682,6 +3762,7 @@ impl Application for Settings {
                         p.scenes.retain(|s| s.id != form.id);
                         p.tiles.retain(|t| *t != Tile::Scene(form.id));
                         p.small.retain(|t| *t != Tile::Scene(form.id));
+                        p.panel_tiles.retain(|(t, _)| *t != Tile::Scene(form.id));
                     });
                 }
             }
@@ -3829,6 +3910,13 @@ impl Application for Settings {
                     drag.at = at;
                     drag.width = width;
                 }
+            }
+            Message::CancelDrag => {
+                self.drag = None;
+                self.tile_drag = None;
+                self.tile_over = None;
+                self.panel_drag = None;
+                self.panel_over = None;
             }
             Message::DragEnd => {
                 // Let go where it was taken (a click), or outside: nothing moves.
@@ -4044,24 +4132,26 @@ impl Application for Settings {
         if self.playing.is_some_and(|at| at.elapsed() < flourish::PLAY) {
             changes = Subscription::batch([changes, iced::time::every(std::time::Duration::from_millis(16)).map(|_| Message::Frame)]);
         }
-        // One of the panel's icons let go anywhere.
+        // One of the panel's icons let go anywhere (or window unfocused).
         if self.panel_drag.is_some() {
             let release = iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
                 | iced::Event::Touch(iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }) => {
                     Some(Message::PanelDragEnd)
                 }
+                iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::CancelDrag),
                 _ => None,
             });
             return Subscription::batch([changes, release]);
         }
-        // A tile let go anywhere.
+        // A tile let go anywhere (or window unfocused).
         if self.tile_drag.is_some() {
             let release = iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
                 | iced::Event::Touch(iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }) => {
                     Some(Message::TileDragEnd)
                 }
+                iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::CancelDrag),
                 _ => None,
             });
             return Subscription::batch([changes, release]);
@@ -4069,12 +4159,13 @@ impl Application for Settings {
         if self.drag.is_none() {
             return changes;
         }
-        // A card let go anywhere.
+        // A card let go anywhere (or window unfocused).
         let release = iced::event::listen_with(|event, _, _| match event {
             iced::Event::Mouse(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
             | iced::Event::Touch(iced::touch::Event::FingerLifted { .. } | iced::touch::Event::FingerLost { .. }) => {
                 Some(Message::DragEnd)
             }
+            iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::CancelDrag),
             _ => None,
         });
         Subscription::batch([changes, release])
@@ -4290,9 +4381,12 @@ static INDEX: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::new(|| {
         (T.git_roots, None, Page::Popup, card(Section::Git)),
         (T.uptime_endpoints, None, Page::Popup, card(Section::Uptime)),
         (T.backups_warn_days, None, Page::Popup, card(Section::Backups)),
+        (T.popup_corner, None, Page::Popup, None),
         (T.backups_custom_cmd, None, Page::Popup, card(Section::Backups)),
         (T.ha_url, None, Page::Popup, card(Section::HomeAssistant)),
+        (T.ha_token, None, Page::Popup, card(Section::HomeAssistant)),
         (T.ha_entities, None, Page::Popup, card(Section::HomeAssistant)),
+        ("Tailscale", Some(T.card_tailscale_hint), Page::Popup, card(Section::Tailscale)),
         // ---- Usage card
         (T.usage_show_card, None, Page::Popup, usage),
         (T.show_on_panel, None, Page::Popup, usage),
@@ -4306,6 +4400,11 @@ static INDEX: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::new(|| {
         ("Claude Code", Some(T.usage_claude_hint), Page::Popup, usage),
         ("Codex", None, Page::Popup, usage),
         ("Antigravity", None, Page::Popup, usage),
+        // ---- Status card
+        (T.status_user, None, Page::Popup, card(Section::Status)),
+        (T.status_battery, None, Page::Popup, card(Section::Status)),
+        (T.status_system_settings, None, Page::Popup, card(Section::Status)),
+        (T.status_power, None, Page::Popup, card(Section::Status)),
         // ---- About
         (T.version, None, Page::About, None),
         (T.website, None, Page::About, None),
@@ -4313,6 +4412,8 @@ static INDEX: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::new(|| {
         (T.help_translate, None, Page::About, None),
         (T.export_settings, Some(T.settings_file_hint), Page::About, None),
         (T.import_settings, Some(T.settings_file_hint), Page::About, None),
+        (T.config_locations, Some(T.config_locations_hint), Page::About, None),
+        (T.reset_settings, None, Page::About, None),
         (T.support, None, Page::About, None),
     ];
     // Each card with a page of its own, by its name.
@@ -4325,13 +4426,30 @@ static INDEX: std::sync::LazyLock<Vec<Setting>> = std::sync::LazyLock::new(|| {
 /// those with it anywhere in their name first, then those with it in
 /// their description; whatever the case.
 fn find(query: &str, index: &[Setting]) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
+    let words: Vec<String> = query
+        .split_whitespace()
+        .map(crate::apps::fold)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
         return Vec::new();
     }
-    let has = |text: &str| text.to_lowercase().contains(&query);
-    let named = |at: &usize| has(index[*at].0);
-    let (mut found, described): (Vec<usize>, Vec<usize>) = (0..index.len()).filter(|at| named(at) || index[*at].1.is_some_and(has)).partition(named);
+    let matches = |text: &str| {
+        let folded = crate::apps::fold(text);
+        words.iter().all(|w| folded.contains(w.as_str()))
+    };
+    let named = |at: &usize| matches(index[*at].0);
+    let combined = |at: &usize| {
+        let item = &index[*at];
+        let full = match item.1 {
+            Some(desc) => format!("{} {desc}", item.0),
+            None => item.0.to_string(),
+        };
+        matches(&full)
+    };
+    let (mut found, described): (Vec<usize>, Vec<usize>) = (0..index.len())
+        .filter(|at| named(at) || combined(at))
+        .partition(named);
     found.extend(described);
     found
 }
@@ -5084,7 +5202,7 @@ fn script_matches(script: &ScriptCard, category: CardCategory, query: &str) -> b
 /// What a card shows, for one not on the popup yet.
 fn section_hint(section: Section) -> &'static str {
     match section {
-        Section::Status => T.always_shown,
+        Section::Status => T.card_status_hint,
         Section::Controls => T.card_controls_hint,
         Section::Calendar => T.card_calendar_hint,
         Section::Weather => T.card_weather_hint,
@@ -5230,7 +5348,8 @@ fn read_tailscale_prefs() -> app::Task<Message> {
 fn has_settings(section: Section) -> bool {
     matches!(
         section,
-        Section::Weather
+        Section::Status
+            | Section::Weather
             | Section::Calendar
             | Section::Clocks
             | Section::Controls

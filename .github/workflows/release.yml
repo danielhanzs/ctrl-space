@@ -172,8 +172,8 @@ jobs:
           SRC_SHA=$(curl -fsSL "$SRC_URL" | sha256sum | awk '{print $1}')
           BIN_SHA=$(curl -fsSL "$BIN_URL" | sha256sum | awk '{print $1}')
 
-          publish_pkg() {
-            local pkg="$1" tmpl="$2" sha="$3"
+          publish_pkg() (
+            local pkg="$1" tmpl="$PWD/$2" sha="$3"
             local dir="/tmp/aur-${pkg}"
             rm -rf "$dir"
             git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "$dir"
@@ -222,7 +222,7 @@ jobs:
               git commit -m "Update ${pkg} to ${VERSION}"
               git push origin HEAD:master
             fi
-          }
+          )
 
           publish_pkg "ctrl-space" "packaging/aur/PKGBUILD" "$SRC_SHA"
           publish_pkg "ctrl-space-bin" "packaging/aur/PKGBUILD-bin" "$BIN_SHA"

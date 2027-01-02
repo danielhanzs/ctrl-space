@@ -61,7 +61,7 @@ pub enum Update {
 #[derive(Default)]
 struct Pending {
     panes: Option<(u64, Vec<Pane>)>,
-    measured: Option<(window::Id, Size)>,
+    measured: Vec<(window::Id, Size)>,
 }
 
 struct Bus {
@@ -88,14 +88,23 @@ fn queue_measured(id: window::Id, size: Size) {
     let b = bus();
     {
         let mut p = b.pending.lock().unwrap_or_else(|e| e.into_inner());
-        p.measured = Some((id, size));
+        p.measured.retain(|(existing, _)| *existing != id);
+        p.measured.push((id, size));
     }
     b.notify.notify_one();
 }
 
-fn take_pending() -> (Option<(u64, Vec<Pane>)>, Option<(window::Id, Size)>) {
+type PendingFrost = (Option<(u64, Vec<Pane>)>, Vec<(window::Id, Size)>);
+
+fn take_pending() -> PendingFrost {
     let mut p = bus().pending.lock().unwrap_or_else(|e| e.into_inner());
-    (p.panes.take(), p.measured.take())
+    (p.panes.take(), std::mem::take(&mut p.measured))
+}
+
+/// Clears cached measured sizes (e.g. after a system theme change so open
+/// header menus re-submit their blur region).
+pub fn clear_measured() {
+    MEASURED.with_borrow_mut(|m| m.clear());
 }
 
 /// Streams blur updates queued by [`Collect`] and [`Measured`] outside
@@ -108,16 +117,16 @@ pub fn subscription() -> Subscription<Update> {
             let b = bus();
             loop {
                 let (panes, measured) = take_pending();
-                let had = panes.is_some() || measured.is_some();
+                let had = panes.is_some() || !measured.is_empty();
                 if let Some((epoch, panes)) = panes
                     && out.send(Update::Panes(epoch, panes)).await.is_err()
                 {
                     break;
                 }
-                if let Some((id, size)) = measured
-                    && out.send(Update::Measured(id, size)).await.is_err()
-                {
-                    break;
+                for (id, size) in measured {
+                    if out.send(Update::Measured(id, size)).await.is_err() {
+                        return;
+                    }
                 }
                 if !had {
                     b.notify.notified().await;
@@ -691,11 +700,14 @@ impl<Message, Theme, Renderer: renderer::Renderer> Widget<Message, Theme, Render
         if redraw(event) {
             let (id, size) = (self.id, layout.bounds().size());
             let changed = MEASURED.with_borrow_mut(|measured| {
-                if measured.iter().any(|m| *m == (id, size)) {
+                if measured.contains(&(id, size)) {
                     return false;
                 }
-                // Only the newest: the windows before it are gone.
-                *measured = vec![(id, size)];
+                measured.retain(|(existing, _)| *existing != id);
+                if measured.len() >= 8 {
+                    measured.remove(0);
+                }
+                measured.push((id, size));
                 true
             });
             if changed {
@@ -831,7 +843,7 @@ mod tests {
         // window.state.synchronize() without reconfiguring the tiny-skia surface, panicking
         // in PixmapMut::from_bytes ("Create pixel map").
         assert!(messages.is_empty(), "Measured::update must not publish synchronously during RedrawRequested");
-        assert_eq!(take_pending().1, Some((id, size)));
+        assert_eq!(take_pending().1, vec![(id, size)]);
     }
 
     #[test]

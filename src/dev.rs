@@ -32,14 +32,133 @@ pub fn preview_hosts() -> Vec<SshHost> {
         .collect()
 }
 
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_p, mut star_t) = (None::<usize>, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_p = Some(pi);
+            pi += 1;
+            star_t = ti;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn expand_ssh_pattern(pattern: &str, ssh_dir: &std::path::Path, home: Option<&std::path::Path>) -> Vec<std::path::PathBuf> {
+    let expanded = if let Some(rest) = pattern.strip_prefix("~/") {
+        let Some(h) = home else { return Vec::new() };
+        h.join(rest)
+    } else if pattern.starts_with('/') {
+        std::path::PathBuf::from(pattern)
+    } else {
+        ssh_dir.join(pattern)
+    };
+    let s = expanded.to_string_lossy();
+    if !s.contains(['*', '?']) {
+        return expanded.is_file().then_some(expanded).into_iter().collect();
+    }
+    // Expand simple glob segments relative to the deepest non-wildcard prefix.
+    let mut dirs = vec![std::path::PathBuf::from("/")];
+    for comp in expanded.components() {
+        let part = comp.as_os_str().to_string_lossy();
+        if comp == std::path::Component::RootDir {
+            continue;
+        }
+        if !part.contains(['*', '?']) {
+            for d in &mut dirs {
+                d.push(comp);
+            }
+            continue;
+        }
+        let mut next = Vec::new();
+        for d in dirs {
+            if let Ok(entries) = std::fs::read_dir(&d) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if glob_match(&part, &name) {
+                        next.push(entry.path());
+                    }
+                }
+            }
+        }
+        next.sort();
+        dirs = next;
+    }
+    dirs.into_iter().filter(|p| p.is_file()).collect()
+}
+
+fn read_ssh_native(ssh_dir: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    const MAX_FILE_BYTES: u64 = 512 * 1024;
+    const MAX_INCLUDED: usize = 64;
+    let Ok(main_cfg) = crate::config::read_file_string(&ssh_dir.join("config"), MAX_FILE_BYTES) else {
+        return String::new();
+    };
+    let mut out = main_cfg.clone();
+    out.push_str("\nMatch all\n");
+    let mut count = 0usize;
+    for raw in main_cfg.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((key, value)) = line.split_once(|c: char| c.is_whitespace() || c == '=') else { continue };
+        if !key.eq_ignore_ascii_case("include") {
+            continue;
+        }
+        let value = value.trim_start_matches(|c: char| c.is_whitespace() || c == '=').trim();
+        for pattern in value.split_whitespace() {
+            for file in expand_ssh_pattern(pattern, ssh_dir, home) {
+                if count >= MAX_INCLUDED {
+                    return out;
+                }
+                if let Ok(text) = crate::config::read_file_string(&file, MAX_FILE_BYTES) {
+                    out.push_str("\nMatch all\n");
+                    out.push_str(&text);
+                    count += 1;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// The hosts of ~/.ssh/config and the files it includes; patterns left out.
 pub async fn ssh_hosts() -> Vec<SshHost> {
+    if !crate::host::in_flatpak() {
+        return tokio::task::spawn_blocking(|| {
+            let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+                return Vec::new();
+            };
+            let text = read_ssh_native(&home.join(".ssh"), Some(&home));
+            parse_ssh(&text)
+        })
+        .await
+        .unwrap_or_default();
+    }
     // Read on the host: a Flatpak doesn't see ~/.ssh.
     let script = r#"cd "$HOME/.ssh" 2>/dev/null || exit 0
 cat config 2>/dev/null
-for pattern in $(sed -n 's/^[[:space:]]*[Ii]nclude[[:space:]]\+//p' config 2>/dev/null); do
-  case $pattern in "~/"*) pattern="$HOME/${pattern#\~/}";; esac
-  for file in $pattern; do [ -f "$file" ] && cat "$file"; done
+printf '\nMatch all\n'
+sed -n 's/^[[:space:]]*[Ii]nclude[[:space:]]\+//; s/[[:space:]]*#.*$//; s/[[:space:]]*$//p' config 2>/dev/null | while IFS= read -r pattern; do
+  [ -n "$pattern" ] || continue
+  case "$pattern" in "~/"*) pattern="$HOME/${pattern#\~/}";; esac
+  for file in $pattern; do
+    if [ -f "$file" ]; then
+      printf '\nMatch all\n'
+      cat "$file"
+    fi
+  done
 done"#;
     host("sh", &["-c", script]).await.map(|text| parse_ssh(&text)).unwrap_or_default()
 }
@@ -104,8 +223,117 @@ pub struct Port {
     pub process: Option<(String, u32)>,
 }
 
+fn parse_proc_net_tcp(text: &str, ipv6: bool) -> Vec<(String, u16, u64)> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.get(3).copied() != Some("0A") {
+            continue;
+        }
+        let Some((ip_hex, port_hex)) = fields.get(1).and_then(|s| s.split_once(':')) else {
+            continue;
+        };
+        let Ok(port) = u16::from_str_radix(port_hex, 16) else {
+            continue;
+        };
+        let inode = fields.get(9).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let address = if !ipv6 {
+            let Ok(word) = u32::from_str_radix(ip_hex, 16) else { continue };
+            std::net::Ipv4Addr::from(word.to_ne_bytes()).to_string()
+        } else {
+            if ip_hex.len() != 32 {
+                continue;
+            }
+            let mut bytes = [0u8; 16];
+            let mut ok = true;
+            for i in 0..4 {
+                if let Ok(word) = u32::from_str_radix(&ip_hex[i * 8..(i + 1) * 8], 16) {
+                    bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_ne_bytes());
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            let addr = std::net::Ipv6Addr::from(bytes);
+            match addr.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => format!("[{addr}]"),
+            }
+        };
+        out.push((address, port, inode));
+    }
+    out
+}
+
+fn ports_native() -> Vec<Port> {
+    use std::collections::{HashMap, HashSet};
+    let mut raw = Vec::new();
+    if let Ok(v4) = std::fs::read_to_string("/proc/net/tcp") {
+        raw.extend(parse_proc_net_tcp(&v4, false));
+    }
+    if let Ok(v6) = std::fs::read_to_string("/proc/net/tcp6") {
+        raw.extend(parse_proc_net_tcp(&v6, true));
+    }
+    let wanted: HashSet<u64> = raw.iter().map(|(_, _, inode)| *inode).filter(|&i| i != 0).collect();
+    let mut owners: HashMap<u64, (String, u32)> = HashMap::new();
+    if !wanted.is_empty()
+        && let Ok(entries) = std::fs::read_dir("/proc")
+    {
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Ok(pid) = fname.to_string_lossy().parse::<u32>() else { continue };
+            let fd_dir = entry.path().join("fd");
+            let Ok(fds) = std::fs::read_dir(fd_dir) else { continue };
+            let mut comm: Option<String> = None;
+            for fd in fds.flatten() {
+                let Ok(target) = std::fs::read_link(fd.path()) else { continue };
+                let s = target.to_string_lossy();
+                let Some(inode) = s
+                    .strip_prefix("socket:[")
+                    .and_then(|r| r.strip_suffix(']'))
+                    .and_then(|n| n.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if wanted.contains(&inode) && !owners.contains_key(&inode) {
+                    let name = comm.get_or_insert_with(|| {
+                        std::fs::read_to_string(entry.path().join("comm"))
+                            .map(|c| c.trim().to_string())
+                            .unwrap_or_default()
+                    });
+                    if !name.is_empty() {
+                        owners.insert(inode, (name.clone(), pid));
+                    }
+                }
+            }
+        }
+    }
+    let mut ports: Vec<Port> = Vec::new();
+    for (address, port, inode) in raw {
+        let process = (inode != 0).then(|| owners.get(&inode).cloned()).flatten();
+        if let Some(seen) = ports
+            .iter_mut()
+            .find(|p| p.port == port && (p.process.is_none() || process.is_none() || p.process == process))
+        {
+            if seen.process.is_none() {
+                seen.process = process;
+            }
+            continue;
+        }
+        ports.push(Port { port, address, process });
+    }
+    ports.sort_by_key(|p| p.port);
+    ports
+}
+
 /// TCP ports something listens on, each once.
 pub async fn ports() -> Vec<Port> {
+    if !crate::host::in_flatpak() {
+        return tokio::task::spawn_blocking(ports_native).await.unwrap_or_default();
+    }
     host("ss", &["-ltnpH"]).await.map(|text| parse_ss(&text)).unwrap_or_default()
 }
 
@@ -161,10 +389,12 @@ pub fn find_ports<'a>(ports: &'a [Port], query: &str) -> Vec<&'a Port> {
     if query.is_empty() {
         return KNOWN.iter().filter_map(|(n, _)| ports.iter().find(|p| p.port == *n)).take(5).collect();
     }
+    let digits = query.bytes().all(|b| b.is_ascii_digit());
     ports
         .iter()
         .filter(|p| {
-            p.port.to_string().starts_with(&query) || p.process.as_ref().is_some_and(|(name, _)| name.to_lowercase().contains(&query))
+            (digits && p.port.to_string().starts_with(&query))
+                || p.process.as_ref().is_some_and(|(name, _)| crate::clipboard::contains_ignore_case(name, &query))
         })
         .take(10)
         .collect()
@@ -184,32 +414,104 @@ pub struct Process {
     pub own: bool,
 }
 
+fn parse_proc_stat(text: &str, uptime: f64, ticks: f64, page_kb: u64) -> Option<(String, f32, u64)> {
+    let open = text.find('(')?;
+    let close = text.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = text[open + 1..close].to_string();
+    let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    let utime: u64 = rest.get(11)?.parse().ok()?;
+    let stime: u64 = rest.get(12)?.parse().ok()?;
+    let starttime: u64 = rest.get(19)?.parse().ok()?;
+    let rss_pages: u64 = rest.get(21)?.parse().ok()?;
+    let total_secs = (utime + stime) as f64 / ticks;
+    let elapsed = (uptime - starttime as f64 / ticks).max(0.01);
+    let cpu = (total_secs / elapsed * 100.0) as f32;
+    let memory = rss_pages.saturating_mul(page_kb);
+    Some((comm, cpu, memory))
+}
+
+fn parse_effective_uid(status: &str) -> Option<u32> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().nth(1)?.parse().ok();
+        }
+    }
+    None
+}
+
+fn processes_native(by_memory: bool) -> Vec<Process> {
+    let uptime = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(1.0);
+    // SAFETY: sysconf/geteuid are always safe and lock-free.
+    let ticks = (unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1)) as f64;
+    let page_kb = (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64) / 1024;
+    let my_uid = unsafe { libc::geteuid() };
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut procs = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Ok(pid) = fname.to_string_lossy().parse::<u32>() else { continue };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+        let Some((name, cpu, memory)) = parse_proc_stat(&stat, uptime, ticks, page_kb) else { continue };
+        let own = std::fs::read_to_string(entry.path().join("status"))
+            .ok()
+            .and_then(|s| parse_effective_uid(&s))
+            .is_some_and(|uid| uid == my_uid);
+        procs.push(Process { pid, name, cpu, memory, own });
+    }
+    if by_memory {
+        procs.sort_by(|a, b| b.memory.cmp(&a.memory).then_with(|| a.pid.cmp(&b.pid)));
+    } else {
+        procs.sort_by(|a, b| b.cpu.total_cmp(&a.cpu).then_with(|| a.pid.cmp(&b.pid)));
+    }
+    procs.truncate(5);
+    procs
+}
+
 /// The five busiest, by processor (or memory) use.
 pub async fn processes(by_memory: bool) -> Vec<Process> {
+    if !crate::host::in_flatpak() {
+        return tokio::task::spawn_blocking(move || processes_native(by_memory)).await.unwrap_or_default();
+    }
     let sort = if by_memory { "--sort=-rss" } else { "--sort=-pcpu" };
-    let me = std::env::var("USER").unwrap_or_default();
-    host("ps", &["-eo", "pid=,user:64=,pcpu=,rss=,comm=", sort])
+    // SAFETY: geteuid is always safe and lock-free.
+    let my_uid = unsafe { libc::geteuid() };
+    host("ps", &["-eo", "pid=,euid=,pcpu=,rss=,comm=", sort])
         .await
-        .map(|text| parse_ps(&text, &me).into_iter().take(5).collect())
+        .map(|text| parse_ps(&text, my_uid).into_iter().take(5).collect())
         .unwrap_or_default()
 }
 
-fn parse_ps(text: &str, me: &str) -> Vec<Process> {
+fn parse_ps(text: &str, my_uid: u32) -> Vec<Process> {
     text.lines()
         .filter_map(|line| {
             let mut f = line.split_whitespace();
             let pid = f.next()?.parse().ok()?;
-            let user = f.next()?;
+            let euid: u32 = f.next()?.parse().ok()?;
             let cpu = f.next()?.parse().ok()?;
             let memory = f.next()?.parse().ok()?;
             let name = f.collect::<Vec<_>>().join(" ");
-            Some(Process { pid, name, cpu, memory, own: user == me })
+            Some(Process { pid, name, cpu, memory, own: euid == my_uid })
         })
         .collect()
 }
 
 /// Asks a process to end (SIGTERM): one of the user's, as `kill` lets.
 pub async fn end(pid: u32) {
+    if !crate::host::in_flatpak() {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            // SAFETY: plain kill(2) with a validated positive PID.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        return;
+    }
     host("kill", &[&pid.to_string()]).await;
 }
 
@@ -304,11 +606,33 @@ mod tests {
         assert_eq!(find_ports(&ports, "").iter().map(|p| p.port).collect::<Vec<_>>(), [8080]);
         assert_eq!(ports[0].address, "127.0.0.53");
         assert_eq!(ports[1].process, Some(("cupsd".into(), 123)));
-        let ps = "  42 me  95.4 357680 php-fpm: pool\n 7 root 1.0 100 sshd\n";
-        let p = parse_ps(ps, "me");
+        let ps = "  42 1000  95.4 357680 php-fpm: pool\n 7 0 1.0 100 sshd\n";
+        let p = parse_ps(ps, 1000);
         assert_eq!((p[0].pid, p[0].name.as_str(), p[0].own, p[1].own), (42, "php-fpm: pool", true, false));
         let virsh = " Id   Name          State\n------------------------------\n 3    win11   running\n -    lab-vm   shut off\n\n";
         let v = parse_virsh(virsh);
         assert_eq!(v, [Vm { name: "win11".into(), state: "running".into() }, Vm { name: "lab-vm".into(), state: "shut off".into() }]);
+    }
+
+    #[test]
+    fn parses_proc_net_stat_and_ssh_glob() {
+        let tcp4 = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345 1\n   1: 00000000:1F90 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1000        0 99999 1\n";
+        let v4 = parse_proc_net_tcp(tcp4, false);
+        assert_eq!(v4, vec![("127.0.0.1".into(), 631, 12345)]);
+
+        let tcp6 = "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0000000000000000FFFF00000100007F:5E66 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 54321 1\n   1: 00000000000000000000000000000000:0016 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 22222 1\n";
+        let v6 = parse_proc_net_tcp(tcp6, true);
+        assert_eq!(v6, vec![("127.0.0.1".into(), 24166, 54321), ("[::]".into(), 22, 22222)]);
+
+        let stat = "42 (Web (Content)) S 1 1 1 0 -1 4194304 0 0 0 0 500 100 0 0 20 0 1 0 1000 0 256 0";
+        let (comm, cpu, mem) = parse_proc_stat(stat, 110.0, 100.0, 4).expect("parsed stat");
+        assert_eq!(comm, "Web (Content)");
+        assert!((cpu - 6.0).abs() < 0.01);
+        assert_eq!(mem, 1024);
+
+        assert_eq!(parse_effective_uid("Name:\tfoo\nUid:\t1000\t1000\t1000\t1000\n"), Some(1000));
+        assert!(glob_match("*.conf", "prod.conf"));
+        assert!(glob_match("host-?.cfg", "host-1.cfg"));
+        assert!(!glob_match("*.conf", "prod.txt"));
     }
 }

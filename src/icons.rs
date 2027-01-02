@@ -11,12 +11,13 @@ use std::{
 
 use cosmic::widget::icon;
 
-static SYMBOLIC_CACHE: LazyLock<Mutex<HashMap<String, icon::Handle>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static APP_ICON_CACHE: LazyLock<Mutex<HashMap<String, icon::Handle>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static BATTERY_CACHE: LazyLock<Mutex<HashMap<(u8, bool, bool), icon::Handle>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type BatteryKey = (u8, bool, bool);
+type IconCache = LazyLock<Mutex<HashMap<String, icon::Handle>>>;
+type BatteryCache = LazyLock<Mutex<HashMap<BatteryKey, icon::Handle>>>;
+
+static SYMBOLIC_CACHE: IconCache = LazyLock::new(|| Mutex::new(HashMap::new()));
+static APP_ICON_CACHE: IconCache = LazyLock::new(|| Mutex::new(HashMap::new()));
+static BATTERY_CACHE: BatteryCache = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Looks up an icon from the current icon theme, caching its handle in memory
 /// so per-frame `view()` calls do not hit disk via `icon::from_name`.
@@ -94,24 +95,17 @@ fn adwaita_symbolic_path(name: &str) -> Option<std::path::PathBuf> {
 
 fn named_cached(name: &str, symbolic: bool) -> icon::Handle {
     let map = if symbolic { &SYMBOLIC_CACHE } else { &APP_ICON_CACHE };
-    let mut cache = map.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(handle) = cache.get(name) {
+    if let Some(handle) = map.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return handle.clone();
     }
-    if cache.len() >= 512 {
-        cache.clear();
-    }
-    let has_exact = icon::from_name(name).fallback(None).path().is_some();
-    let handle = if has_exact {
-        let builder = icon::from_name(name);
-        if symbolic { builder.symbolic(true).handle() } else { builder.handle() }
-    } else if let Some(cand) = fallback_names(name)
+    let handle = if let Some(path) = icon::from_name(name).fallback(None).path() {
+        icon::from_path(path).symbolic(symbolic)
+    } else if let Some(path) = fallback_names(name)
         .iter()
         .copied()
-        .find(|c| icon::from_name(*c).fallback(None).path().is_some())
+        .find_map(|c| icon::from_name(c).fallback(None).path())
     {
-        let builder = icon::from_name(cand);
-        if symbolic { builder.symbolic(true).handle() } else { builder.handle() }
+        icon::from_path(path).symbolic(symbolic)
     } else if symbolic
         && let Some(path) = adwaita_symbolic_path(name)
             .or_else(|| fallback_names(name).iter().find_map(|c| adwaita_symbolic_path(c)))
@@ -121,6 +115,10 @@ fn named_cached(name: &str, symbolic: bool) -> icon::Handle {
         let builder = icon::from_name(name);
         if symbolic { builder.symbolic(true).handle() } else { builder.handle() }
     };
+    let mut cache = map.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 1024 {
+        cache.clear();
+    }
     cache.insert(name.to_string(), handle.clone());
     handle
 }
@@ -208,10 +206,10 @@ pub fn battery(percent: f64, charging: bool, limited: bool) -> icon::Handle {
     }
     drop(cache);
     let cosmic_name = battery_name(percent, charging, limited);
-    let handle = if icon::from_name(cosmic_name.as_str()).fallback(None).path().is_some() {
-        named(&cosmic_name)
+    let handle = if let Some(path) = icon::from_name(cosmic_name.as_str()).fallback(None).path() {
+        icon::from_path(path).symbolic(true)
     } else {
-        let std_level = ((percent.clamp(0.0, 100.0) / 10.0).round() as u8 * 10).min(100);
+        let std_level = ((f64::from(level) / 10.0).round() as u8 * 10).min(100);
         let charging = if charging { "-charging" } else { "" };
         named(&format!("battery-level-{std_level}{charging}-symbolic"))
     };

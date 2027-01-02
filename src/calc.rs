@@ -10,6 +10,9 @@ use jiff::{ZonedDateTime, civil, tz::TimeZone};
 /// `comma`: the region writes "1,5", so a comma is a decimal point too.
 pub fn answer(query: &str, comma: bool) -> Option<(String, String)> {
     let query = query.trim();
+    if query.len() > 512 {
+        return None;
+    }
     if let Some(tz) = convert_timezone(query) {
         return Some(tz);
     }
@@ -52,7 +55,7 @@ fn number(s: &str, comma: bool) -> Option<f64> {
 
 fn eval_tokens(tokens: Vec<Tok>) -> Option<f64> {
     let len = tokens.len();
-    let mut parser = Parser { tokens, at: 0 };
+    let mut parser = Parser { tokens, at: 0, depth: 0 };
     let value = parser.sum()?;
     (parser.at == len && value.is_finite()).then_some(value)
 }
@@ -147,12 +150,24 @@ fn tokens(s: &str, comma: bool) -> Option<(Vec<Tok>, bool)> {
 /// sum := product (± product)*; product := unary ((* / % | implicit) unary)*;
 /// unary := -unary | power; power := percent (^ unary)?;
 /// percent := atom %?; atom := number | const | func(sum) | (sum).
+const MAX_DEPTH: usize = 64;
+
 struct Parser {
     tokens: Vec<Tok>,
     at: usize,
+    depth: usize,
 }
 
 impl Parser {
+    fn enter<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.depth >= MAX_DEPTH {
+            return None;
+        }
+        self.depth += 1;
+        let out = f(self);
+        self.depth -= 1;
+        out
+    }
     fn peek(&self) -> Option<Tok> {
         self.tokens.get(self.at).copied()
     }
@@ -197,10 +212,10 @@ impl Parser {
 
     fn unary(&mut self) -> Option<f64> {
         if self.eat('-') {
-            return Some(-self.unary()?);
+            return Some(-self.enter(Self::unary)?);
         }
         if self.eat('+') {
-            return self.unary();
+            return self.enter(Self::unary);
         }
         self.power()
     }
@@ -208,7 +223,7 @@ impl Parser {
     fn power(&mut self) -> Option<f64> {
         let base = self.percent()?;
         // Right to left: 2^3^2 is 2^9.
-        if self.eat('^') { Some(base.powf(self.unary()?)) } else { Some(base) }
+        if self.eat('^') { Some(base.powf(self.enter(Self::unary)?)) } else { Some(base) }
     }
 
     fn percent(&mut self) -> Option<f64> {
@@ -227,7 +242,7 @@ impl Parser {
                 if !self.eat('(') {
                     return None;
                 }
-                let value = self.sum()?;
+                let value = self.enter(Self::sum)?;
                 if !(self.eat(')') || self.at == self.tokens.len()) {
                     return None;
                 }
@@ -238,7 +253,7 @@ impl Parser {
             }
             Tok::Op('(') => {
                 self.at += 1;
-                let value = self.sum()?;
+                let value = self.enter(Self::sum)?;
                 // An unclosed bracket at the end: closed, as typing goes.
                 (self.eat(')') || self.at == self.tokens.len()).then_some(value)
             }
@@ -349,24 +364,49 @@ fn word_spans(s: &str) -> Vec<(usize, usize, &str)> {
     spans
 }
 
-fn resolve_tz(name: &str) -> Option<TimeZone> {
+fn resolve_tz(name: &str) -> Option<(TimeZone, Option<&'static str>)> {
     let lower = name.to_ascii_lowercase();
+    let fixed = match lower.as_str() {
+        "est" => Some((-5 * 3600, "EST")),
+        "edt" => Some((-4 * 3600, "EDT")),
+        "cst" => Some((-6 * 3600, "CST")),
+        "cdt" => Some((-5 * 3600, "CDT")),
+        "mst" => Some((-7 * 3600, "MST")),
+        "mdt" => Some((-6 * 3600, "MDT")),
+        "pst" => Some((-8 * 3600, "PST")),
+        "pdt" => Some((-7 * 3600, "PDT")),
+        "wet" => Some((0, "WET")),
+        "west" => Some((3600, "WEST")),
+        "bst" => Some((3600, "BST")),
+        "cet" => Some((3600, "CET")),
+        "cest" => Some((2 * 3600, "CEST")),
+        "eet" => Some((2 * 3600, "EET")),
+        "eest" => Some((3 * 3600, "EEST")),
+        "ist" => Some((5 * 3600 + 30 * 60, "IST")),
+        "jst" => Some((9 * 3600, "JST")),
+        "kst" => Some((9 * 3600, "KST")),
+        "aest" => Some((10 * 3600, "AEST")),
+        "aedt" => Some((11 * 3600, "AEDT")),
+        _ => None,
+    };
+    if let Some((secs, label)) = fixed {
+        return jiff::tz::Offset::from_seconds(secs)
+            .ok()
+            .map(|o| (TimeZone::fixed(o), Some(label)));
+    }
     let iana = match lower.as_str() {
         "utc" | "gmt" | "z" => "UTC",
-        "cet" | "cest" | "berlin" | "paris" => "Europe/Berlin",
+        "berlin" | "paris" => "Europe/Berlin",
         "budapest" => "Europe/Budapest",
-        "london" | "bst" => "Europe/London",
-        "est" | "edt" | "ny" | "newyork" => "America/New_York",
-        "cst" | "cdt" => "America/Chicago",
-        "mst" | "mdt" => "America/Denver",
-        "pst" | "pdt" | "la" => "America/Los_Angeles",
-        "jst" | "tokyo" => "Asia/Tokyo",
-        "ist" => "Asia/Kolkata",
-        "aest" | "aedt" | "sydney" => "Australia/Sydney",
-        "local" => return Some(TimeZone::system()),
-        _ => return TimeZone::get(name).ok(),
+        "london" => "Europe/London",
+        "ny" | "newyork" => "America/New_York",
+        "la" => "America/Los_Angeles",
+        "tokyo" => "Asia/Tokyo",
+        "sydney" => "Australia/Sydney",
+        "local" => return Some((TimeZone::system(), None)),
+        _ => return TimeZone::get(name).ok().map(|tz| (tz, None)),
     };
-    TimeZone::get(iana).ok()
+    TimeZone::get(iana).ok().map(|tz| (tz, None))
 }
 
 fn parse_clock(s: &str) -> Option<civil::Time> {
@@ -381,23 +421,24 @@ fn parse_clock(s: &str) -> Option<civil::Time> {
 /// Converts "14:00 UTC to CET", "now in Tokyo", etc. relative to `now`.
 fn convert_timezone_at(query: &str, now: &ZonedDateTime) -> Option<(String, String)> {
     let words: Vec<&str> = query.split_whitespace().collect();
-    let (src_zoned, dst_tz) = match words.as_slice() {
+    let (src_zoned, dst_tz, dst_label) = match words.as_slice() {
         [first, prep, dst] if first.eq_ignore_ascii_case("now") && is_connector(prep) => {
-            (now.clone(), resolve_tz(dst)?)
+            let (dst_tz, dst_label) = resolve_tz(dst)?;
+            (now.clone(), dst_tz, dst_label)
         }
         [time_str, src, dst] => {
             let time = parse_clock(time_str)?;
-            let src_tz = resolve_tz(src)?;
-            let dst_tz = resolve_tz(dst)?;
+            let (src_tz, _) = resolve_tz(src)?;
+            let (dst_tz, dst_label) = resolve_tz(dst)?;
             let src_date = now.with_time_zone(src_tz.clone()).date();
-            (src_date.to_datetime(time).to_zoned_datetime(src_tz).ok()?, dst_tz)
+            (src_date.to_datetime(time).to_zoned_datetime(src_tz).ok()?, dst_tz, dst_label)
         }
         [time_str, src, prep, dst] if is_connector(prep) => {
             let time = parse_clock(time_str)?;
-            let src_tz = resolve_tz(src)?;
-            let dst_tz = resolve_tz(dst)?;
+            let (src_tz, _) = resolve_tz(src)?;
+            let (dst_tz, dst_label) = resolve_tz(dst)?;
             let src_date = now.with_time_zone(src_tz.clone()).date();
-            (src_date.to_datetime(time).to_zoned_datetime(src_tz).ok()?, dst_tz)
+            (src_date.to_datetime(time).to_zoned_datetime(src_tz).ok()?, dst_tz, dst_label)
         }
         _ => return None,
     };
@@ -409,7 +450,7 @@ fn convert_timezone_at(query: &str, now: &ZonedDateTime) -> Option<(String, Stri
         d if d > 0 => format!("{hm} (+{d}d)"),
         d => format!("{hm} ({d}d)"),
     };
-    let label = dst_zoned.strftime("%Z").to_string();
+    let label = dst_label.map(str::to_string).unwrap_or_else(|| dst_zoned.strftime("%Z").to_string());
     Some((text, label))
 }
 
@@ -455,14 +496,12 @@ fn convert(query: &str, comma: bool) -> Option<(f64, &'static str)> {
         [_, .., (f_start, _, from), (_, _, prep), (_, _, to)] if is_connector(prep) => Some((*f_start, *from, *to)),
         [_, .., (f_start, _, from), (_, _, to)] => Some((*f_start, *from, *to)),
         _ => None,
-    } {
-        if let (Some(from), Some(to)) = (find(from), find(to)) {
-            if from.kind == to.kind {
-                if let Some(value) = eval_expr(&query[..prefix_end], comma) {
-                    return Some(((value * from.scale + from.offset - to.offset) / to.scale, to.shown));
-                }
-            }
-        }
+    } && let (Some(from), Some(to)) = (find(from), find(to))
+        && from.kind == to.kind
+        && let Some(value) = eval_expr(&query[..prefix_end], comma)
+    {
+        let converted = (value * from.scale + from.offset - to.offset) / to.scale;
+        return converted.is_finite().then_some((converted, to.shown));
     }
 
     // Glued number and unit: "5km to mi", "30°C to F".
@@ -479,7 +518,8 @@ fn convert(query: &str, comma: bool) -> Option<(f64, &'static str)> {
         _ => return None,
     };
     let (from, to) = (find(from)?, find(to)?);
-    (from.kind == to.kind).then(|| ((value * from.scale + from.offset - to.offset) / to.scale, to.shown))
+    let converted = (value * from.scale + from.offset - to.offset) / to.scale;
+    (from.kind == to.kind && converted.is_finite()).then_some((converted, to.shown))
 }
 
 /// Up to six significant digits, no trailing zeros: 3.10686, 84, 0.333333.
@@ -598,6 +638,7 @@ mod tests {
     fn timezone_conversions() {
         let winter: jiff::ZonedDateTime = "2026-01-15T12:00:00Z[UTC]".parse().unwrap();
         assert_eq!(super::convert_timezone_at("14:00 UTC to CET", &winter), Some(("15:00".into(), "CET".into())));
+        assert_eq!(super::convert_timezone_at("14:00 UTC to CEST", &winter), Some(("16:00".into(), "CEST".into())));
         assert_eq!(super::convert_timezone_at("14:00 UTC EST", &winter), Some(("09:00".into(), "EST".into())));
         assert_eq!(super::convert_timezone_at("20:00 UTC to Tokyo", &winter), Some(("05:00 (+1d)".into(), "JST".into())));
         assert_eq!(super::convert_timezone_at("02:00 UTC to EST", &winter), Some(("21:00 (-1d)".into(), "EST".into())));
@@ -613,5 +654,13 @@ mod tests {
 
         assert_eq!(super::convert_timezone_at("14:00 UTC to Nowhere", &winter), None);
         assert_eq!(super::convert_timezone_at("25:00 UTC to CET", &winter), None);
+    }
+
+    #[test]
+    fn guards_recursion_and_overflow() {
+        assert_eq!(answer(&format!("{}1{}", "(".repeat(200), ")".repeat(200)), false), None);
+        assert_eq!(answer(&format!("{}1", "-".repeat(200)), false), None);
+        assert_eq!(answer(&"1".repeat(600), false), None);
+        assert_eq!(sum("1e308 km to mm"), None);
     }
 }

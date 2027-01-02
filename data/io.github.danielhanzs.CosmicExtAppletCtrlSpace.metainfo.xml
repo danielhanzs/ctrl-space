@@ -76,19 +76,19 @@
   <screenshots>
     <screenshot type="default">
       <caption>Quick tiles, sliders, the calendar and the weather with air quality, in one popup</caption>
-      <image>https://raw.githubusercontent.com/danielhanzs/ctrl-space/v2.5.0/data/screenshots/dropdown.png</image>
+      <image>https://raw.githubusercontent.com/danielhanzs/ctrl-space/v2.5.3/data/screenshots/dropdown.png</image>
     </screenshot>
     <screenshot>
       <caption>Three columns: calendar, weather, clocks, tasks, a note, system and AI usage</caption>
-      <image>https://raw.githubusercontent.com/danielhanzs/ctrl-space/v2.5.0/data/screenshots/columns.png</image>
+      <image>https://raw.githubusercontent.com/danielhanzs/ctrl-space/v2.5.3/data/screenshots/columns.png</image>
     </screenshot>
     <screenshot>
       <caption>As separate islands, with medium-contrast tiles, the AI usage and world clocks</caption>
-      <image>https://raw.githubusercontent.com/danielhanzs/ctrl-space/v2.5.0/data/screenshots/islands.png</image>
+      <image>https://raw.githubusercontent.com/danielhanzs/ctrl-space/v2.5.3/data/screenshots/islands.png</image>
     </screenshot>
     <screenshot>
       <caption>The settings window: how the popup opens and how its cards come in</caption>
-      <image>https://raw.githubusercontent.com/danielhanzs/ctrl-space/v2.5.0/data/screenshots/settings.png</image>
+      <image>https://raw.githubusercontent.com/danielhanzs/ctrl-space/v2.5.3/data/screenshots/settings.png</image>
     </screenshot>
   </screenshots>
   <launchable type="desktop-id">io.github.danielhanzs.CosmicExtAppletCtrlSpace.desktop</launchable>
@@ -138,6 +138,11 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="2.5.3" date="2027-01-02">
+      <description>
+        <p>Fixes for Keep Awake &amp; Game Mode (#42), popup focus-loss dismissal (#43), config locations &amp; reset (#49), brightness fallback after reboot (#50), configurable Status bar (#51), native DDC/CI / systemd D-Bus / /proc / SSH backends, stability &amp; performance fixes, and dependency updates.</p>
+      </description>
+    </release>
     <release version="2.5.2" date="2026-12-27">
       <description>
         <p>Dynamic Island panel item with live downloads, KDE Connect calls, timers, recordings, weather and battery strips; search filter in Show on the panel; Desktop-only card badge; faster open latency and 60 fps polish; D-Bus and path security hardening.</p>

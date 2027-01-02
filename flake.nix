@@ -24,7 +24,7 @@
         in {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "ctrl-space";
-            version = "2.4.6";
+            version = "2.5.3";
             src = self;
             cargoLock = {
               lockFile = ./Cargo.lock;

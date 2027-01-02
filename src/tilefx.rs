@@ -124,6 +124,9 @@ impl<M> canvas::Program<M, cosmic::Theme, Renderer> for TileFx {
         // As the tile's own icon would be: readable on the accent.
         let fg: Color = if self.lit { crate::style::readable(cosmic.accent_button.base.into()) } else { cosmic.button.on.into() };
         let mut frame = Frame::new(renderer, bounds.size());
+        if bounds.width <= 0.0 || bounds.height <= 0.0 {
+            return vec![frame.into_geometry()];
+        }
         frame.scale(bounds.width.min(bounds.height) / 16.0);
         let t = self.t.clamp(0.0, 1.0);
         let mid = Point::new(8.0, 8.0);
@@ -140,12 +143,15 @@ impl<M> canvas::Program<M, cosmic::Theme, Renderer> for TileFx {
                 bitten(&mut frame, mid, r, bite, rb, fg);
                 let day = 1.0 - night;
                 if day > 0.02 {
-                    for i in 0..8 {
-                        let (sin, cos) = (i as f32 * TAU / 8.0 + night * PI / 4.0).sin_cos();
-                        let (from, to) = (r + 1.2, r + 1.2 + 2.0 * day);
-                        let ray = Path::line(Point::new(mid.x + cos * from, mid.y + sin * from), Point::new(mid.x + cos * to, mid.y + sin * to));
-                        frame.stroke(&ray, stroke(faded(fg, day), 1.1));
-                    }
+                    let rays = Path::new(|b| {
+                        for i in 0..8 {
+                            let (sin, cos) = (i as f32 * TAU / 8.0 + night * PI / 4.0).sin_cos();
+                            let (from, to) = (r + 1.2, r + 1.2 + 2.0 * day);
+                            b.move_to(Point::new(mid.x + cos * from, mid.y + sin * from));
+                            b.line_to(Point::new(mid.x + cos * to, mid.y + sin * to));
+                        }
+                    });
+                    frame.stroke(&rays, stroke(faded(fg, day), 1.1));
                 }
             }
             Motion::Plane => {

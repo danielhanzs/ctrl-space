@@ -6,14 +6,28 @@ use std::time::Duration;
 
 use crate::host;
 
-/// Runs `program` with `LC_ALL=C` up to two minutes; returns stdout if exit
-/// status is in `ok_codes`.
+/// Runs `program` with `LC_ALL=C` up to two minutes; returns up to 2 MiB of
+/// stdout if exit status is in `ok_codes`.
 async fn run_status(program: &str, args: &[&str], ok_codes: &[i32]) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    const MAX_OUT: u64 = 2 * 1024 * 1024;
     let mut cmd = host::command("env");
-    cmd.arg("LC_ALL=C").arg(program).args(args).kill_on_drop(true);
-    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await.ok()?.ok()?;
-    let code = out.status.code()?;
-    ok_codes.contains(&code).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    cmd.arg("LC_ALL=C")
+        .arg(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let work = async {
+        let mut buf = Vec::new();
+        stdout.take(MAX_OUT).read_to_end(&mut buf).await.ok()?;
+        let status = child.wait().await.ok()?;
+        let code = status.code()?;
+        ok_codes.contains(&code).then(|| String::from_utf8_lossy(&buf).into_owned())
+    };
+    tokio::time::timeout(Duration::from_secs(120), work).await.ok().flatten()
 }
 
 fn parse_apt(out: &str) -> usize {
@@ -45,14 +59,42 @@ fn parse_flatpak(out: &str) -> usize {
     apps.len()
 }
 
+#[derive(Clone, Copy)]
+enum PkgMgr {
+    Apt,
+    Dnf,
+    Arch,
+}
+
+static PKG_MGR: std::sync::OnceLock<PkgMgr> = std::sync::OnceLock::new();
+
 async fn system_updates() -> usize {
+    if let Some(mgr) = PKG_MGR.get().copied() {
+        return match mgr {
+            PkgMgr::Apt => run_status("apt", &["list", "--upgradable"], &[0])
+                .await
+                .as_deref()
+                .map_or(0, parse_apt),
+            PkgMgr::Dnf => run_status("dnf", &["check-update", "-q"], &[0, 100])
+                .await
+                .as_deref()
+                .map_or(0, parse_dnf),
+            PkgMgr::Arch => run_status("checkupdates", &[], &[0, 2])
+                .await
+                .as_deref()
+                .map_or(0, parse_arch),
+        };
+    }
     if let Some(out) = run_status("apt", &["list", "--upgradable"], &[0]).await {
+        _ = PKG_MGR.set(PkgMgr::Apt);
         return parse_apt(&out);
     }
     if let Some(out) = run_status("dnf", &["check-update", "-q"], &[0, 100]).await {
+        _ = PKG_MGR.set(PkgMgr::Dnf);
         return parse_dnf(&out);
     }
     if let Some(out) = run_status("checkupdates", &[], &[0, 2]).await {
+        _ = PKG_MGR.set(PkgMgr::Arch);
         return parse_arch(&out);
     }
     0

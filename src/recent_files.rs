@@ -198,7 +198,7 @@ pub fn parse_xbel(xml: &str) -> Vec<(PathBuf, i64)> {
         let ts = visited.max(modified).max(added);
         results.push((path, ts));
     }
-    results.sort_by(|a, b| b.1.cmp(&a.1));
+    results.sort_by_key(|entry| std::cmp::Reverse(entry.1));
     results
 }
 
@@ -306,10 +306,7 @@ pub fn is_allowed_in_home(canon_path: &Path, canon_home: &Path) -> bool {
     let Some(name) = canon_path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
-    if is_blocked_extension(name) {
-        return false;
-    }
-    true
+    !is_blocked_extension(name)
 }
 
 fn is_blocked_extension(name: &str) -> bool {
@@ -420,7 +417,8 @@ pub fn scan_native(prefs: &RecentFilesPrefs, home: &Path) -> ScanReport {
             let mtime = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
             (m.len(), mtime)
         });
-        static XBEL_CACHE: std::sync::LazyLock<std::sync::Mutex<Option<((u64, u128), Vec<(PathBuf, i64)>)>>> =
+        type XbelCacheEntry = ((u64, u128), Vec<(PathBuf, i64)>);
+        static XBEL_CACHE: std::sync::LazyLock<std::sync::Mutex<Option<XbelCacheEntry>>> =
             std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
         let cached = xbel_stamp.and_then(|st| {
             let guard = XBEL_CACHE.lock().unwrap_or_else(|e| e.into_inner());
@@ -495,7 +493,7 @@ pub fn scan_native(prefs: &RecentFilesPrefs, home: &Path) -> ScanReport {
         folders.push(user_dirs.documents.clone());
     }
     if prefs.desktop {
-        folders.push(user_dirs.desktop.clone());
+        folders.push(user_dirs.desktop);
     }
 
     for folder in folders {
@@ -538,7 +536,10 @@ pub fn scan_native(prefs: &RecentFilesPrefs, home: &Path) -> ScanReport {
             if home_dev.is_some_and(|d| meta.dev() != d) {
                 continue;
             }
-            let Ok(canon) = fs::canonicalize(&path) else { continue };
+            // `canon_dir` is already canonical and `meta` confirmed this entry is a
+            // non-symlink regular file, so joining `fname` avoids an extra `canonicalize()`
+            // syscall chain for every single file in the directory.
+            let canon = canon_dir.join(&fname);
             if !is_allowed_in_home(&canon, &canon_home) {
                 continue;
             }
@@ -601,7 +602,7 @@ pub fn parse_flatpak_probe(stdout: &[u8], limit: usize) -> (Vec<RecentFile>, Vec
         }
     }
 
-    let Some(home_path) = home.clone() else {
+    let Some(home_path) = home else {
         return (Vec::new(), xbel_entries, None);
     };
 
@@ -635,7 +636,8 @@ fn parse_find_epoch(token: &[u8]) -> i64 {
 /// separators, and emits up to 4 MB of `recently-used.xbel`. No user-supplied
 /// paths are ever interpolated into shell syntax.
 const FLATPAK_PROBE_SCRIPT: &str = r#"
-printf 'HOME\0%s\0' "$HOME"
+HOME_REAL="$(readlink -f -- "$HOME" 2>/dev/null || printf '%s' "$HOME")"
+printf 'HOME\0%s\0' "$HOME_REAL"
 scan_dir() {
     [ -d "$1" ] || return 0
     find "$1" -maxdepth 1 -xdev -type f ! -name '.*' -printf 'F\0%B@\0%T@\0%p\0' 2>/dev/null | head -z -n 8000
@@ -645,8 +647,8 @@ xdg_dir() {
     if command -v xdg-user-dir >/dev/null 2>&1; then
         d="$(xdg-user-dir "$1" 2>/dev/null)"
     fi
-    if [ -z "$d" ] || [ "$d" = "$HOME" ]; then
-        d="$HOME/$2"
+    if [ -z "$d" ] || [ "$d" = "$HOME" ] || [ "$d" = "$HOME_REAL" ]; then
+        d="$HOME_REAL/$2"
     fi
     printf '%s' "$d"
 }
@@ -714,7 +716,13 @@ async fn scan_flatpak(prefs: &RecentFilesPrefs) -> ScanReport {
         tracing::warn!("recent_files: Flatpak host probe timed out or failed");
         return report;
     };
-    let (folder_items, xbel_entries, Some(home_path)) = parse_flatpak_probe(&out.stdout, prefs.display_limit() * 2) else {
+    let limit = prefs.display_limit() * 2;
+    let stdout = out.stdout;
+    let (folder_items, xbel_entries, Some(home_path)) =
+        tokio::task::spawn_blocking(move || parse_flatpak_probe(&stdout, limit))
+            .await
+            .unwrap_or_else(|_| (Vec::new(), Vec::new(), None))
+    else {
         return report;
     };
     report.xbel_count = xbel_entries.len();
@@ -745,10 +753,10 @@ async fn scan_flatpak(prefs: &RecentFilesPrefs) -> ScanReport {
             while idx + 1 < parts.len() {
                 let orig = PathBuf::from(String::from_utf8_lossy(parts[idx]).as_ref());
                 let real = PathBuf::from(String::from_utf8_lossy(parts[idx + 1]).as_ref());
-                if is_allowed_in_home(&real, &home_path) {
-                    if let Some(&ts) = ts_map.get(orig.as_path()) {
-                        by_path.entry(real).and_modify(|old| *old = (*old).max(ts)).or_insert(ts);
-                    }
+                if is_allowed_in_home(&real, &home_path)
+                    && let Some(&ts) = ts_map.get(orig.as_path())
+                {
+                    by_path.entry(real).and_modify(|old| *old = (*old).max(ts)).or_insert(ts);
                 }
                 idx += 2;
             }
@@ -804,10 +812,13 @@ pub fn open_file(path: &str) -> bool {
         if meta.file_type().is_symlink() || !meta.is_file() {
             return false;
         }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| fs::canonicalize(h).ok())
-            && let Ok(canon) = fs::canonicalize(p)
-            && !is_allowed_in_home(&canon, &home)
-        {
+        let (Some(home), Ok(canon)) = (
+            std::env::var_os("HOME").map(PathBuf::from).and_then(|h| fs::canonicalize(h).ok()),
+            fs::canonicalize(p),
+        ) else {
+            return false;
+        };
+        if !is_allowed_in_home(&canon, &home) {
             return false;
         }
     }
@@ -831,10 +842,13 @@ pub fn open_folder(path: &str) -> bool {
         if !p.is_dir() {
             return false;
         }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| fs::canonicalize(h).ok())
-            && let Ok(canon) = fs::canonicalize(p)
-            && !canon.starts_with(&home)
-        {
+        let (Some(home), Ok(canon)) = (
+            std::env::var_os("HOME").map(PathBuf::from).and_then(|h| fs::canonicalize(h).ok()),
+            fs::canonicalize(p),
+        ) else {
+            return false;
+        };
+        if !canon.starts_with(&home) {
             return false;
         }
     }
@@ -982,11 +996,15 @@ pub fn is_direct_image(name: &str) -> bool {
 
 fn decode_thumb_bytes(bytes: &[u8]) -> Option<image::RgbaImage> {
     use image::ImageDecoder;
-    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .ok()?
-        .into_decoder()
         .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
     img.apply_orientation(orientation);
@@ -1109,14 +1127,21 @@ fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
 }
 
 const FLATPAK_THUMB_SCRIPT: &str = r#"
+HOME_REAL="$(readlink -f -- "$HOME" 2>/dev/null || printf '%s' "$HOME")"
 cache_base="${XDG_CACHE_HOME:-$HOME/.cache}/thumbnails"
+total=0
+max_total=33554432
 while [ "$#" -ge 5 ]; do
     idx="$1"; is_img="$2"; p="$3"; ts="$4"; tname="$5"
     shift 5
+    [ "$total" -lt "$max_total" ] || break
     [ -f "$p" ] && [ ! -L "$p" ] || continue
     rp="$(readlink -f -- "$p" 2>/dev/null)" || continue
-    case "$rp" in "$HOME"/*) ;; *) continue ;; esac
+    case "$rp" in "$HOME_REAL"/*) ;; *) continue ;; esac
+    rel="${rp#"$HOME_REAL"/}"
+    case "/$rel" in */.*) continue ;; esac
     src=""
+    sz=0
     if [ "$is_img" = "1" ]; then
         sz="$(wc -c < "$rp" 2>/dev/null)"
         if [ -n "$sz" ] && [ "$sz" -gt 0 ] && [ "$sz" -le 16777216 ]; then
@@ -1138,6 +1163,7 @@ while [ "$#" -ge 5 ]; do
         done
     fi
     if [ -n "$src" ]; then
+        total=$((total + sz))
         printf 'T\0%s\0' "$idx"
         head -c 16777216 -- "$src" 2>/dev/null | base64 | tr -d '\n'
         printf '\0'
@@ -1190,7 +1216,11 @@ async fn load_thumbs_flatpak(items: &[(String, i64)]) -> Vec<((String, i64), ima
         tracing::warn!("recent_files: Flatpak thumbnail probe timed out or failed");
         return Vec::new();
     };
-    parse_flatpak_thumbs(&out.stdout, items)
+    let stdout = out.stdout;
+    let items_owned = items.to_vec();
+    tokio::task::spawn_blocking(move || parse_flatpak_thumbs(&stdout, &items_owned))
+        .await
+        .unwrap_or_default()
 }
 
 /// Async entry point loading thumbnails for `(path, timestamp)` entries in native or Flatpak mode.
@@ -1346,9 +1376,9 @@ XDG_DESKTOP_DIR="$HOME/Asztal"
     fn parses_nul_delimited_flatpak_probe_safely() {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"HOME\0/home/daniel\0");
-        buf.extend_from_slice(b"F\0-1.-000000010\01796638500.5\0/home/daniel/Downloads/Line1\nLine2.pdf\0");
-        buf.extend_from_slice(b"F\01796639000.0\01796638000.0\0/home/daniel/Pictures/Screenshots/shot.png\0");
-        buf.extend_from_slice(b"F\01796639999.0\01796639999.0\0/etc/passwd\0");
+        buf.extend_from_slice(b"F\0-1.-000000010\x001796638500.5\0/home/daniel/Downloads/Line1\nLine2.pdf\0");
+        buf.extend_from_slice(b"F\x001796639000.0\x001796638000.0\0/home/daniel/Pictures/Screenshots/shot.png\0");
+        buf.extend_from_slice(b"F\x001796639999.0\x001796639999.0\0/etc/passwd\0");
         buf.extend_from_slice(b"XBEL\0<xbel><bookmark href=\"file:///home/daniel/Documents/notes.md\" visited=\"2026-12-07T08:00:00Z\"/></xbel>\0");
 
         let (items, xbel, home) = parse_flatpak_probe(&buf, 8);

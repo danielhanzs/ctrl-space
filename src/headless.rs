@@ -30,7 +30,7 @@ pub struct Shot {
 impl Shot {
     /// How many colors are in it: one is a picture of nothing.
     pub fn colors(&self) -> usize {
-        self.rgba.chunks_exact(4).collect::<std::collections::HashSet<_>>().len()
+        self.rgba.as_chunks::<4>().0.iter().collect::<std::collections::HashSet<_>>().len()
     }
 }
 

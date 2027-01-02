@@ -63,6 +63,9 @@ impl Event {
     /// it; for an all-day one, by its own dates and how it repeats.
     fn on(&self, day: civil::Date) -> bool {
         let Some(d) = &self.days else { return true };
+        if day < d.start {
+            return false;
+        }
         // The latest start of an occurrence on or before `day`.
         let start = match d.repeats {
             None => d.start,
@@ -211,7 +214,13 @@ async fn open_marked(
         .await?;
     // Calendars turned off in Ctrl Space's settings (its own choice; GNOME's
     // and the others' stay as they are).
-    let hidden = if kind == "Calendar" { crate::config::Prefs::load_shared().hidden_calendars } else { Vec::new() };
+    let hidden = if kind == "Calendar" {
+        tokio::task::spawn_blocking(|| crate::config::Prefs::load_shared().hidden_calendars)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let mut opened = Vec::new();
     for ifaces in objects.values() {
         let Some((_, props)) =
@@ -334,7 +343,7 @@ async fn read(first: civil::Date, days: i8) -> zbus::Result<HashMap<civil::Date,
                         &(query.as_str(),),
                     )
                     .await;
-                match reply.and_then(|r| r.body().deserialize::<Vec<String>>().map_err(Into::into)) {
+                match reply.and_then(|r| r.body().deserialize::<Vec<String>>()) {
                     Ok(objects) => events.extend(objects.iter().flat_map(|ics| {
                         let holiday = *holidays && !observance(ics);
                         parse(ics, tz).into_iter().filter(|e| e.on(day)).map(move |mut e| {
@@ -350,11 +359,12 @@ async fn read(first: civil::Date, days: i8) -> zbus::Result<HashMap<civil::Date,
             (day, events)
         }
     };
-    let days: HashMap<_, _> = futures::future::join_all((0..days).map(day_events))
-        .await
-        .into_iter()
-        .filter(|(_, events)| !events.is_empty())
-        .collect();
+    use futures::StreamExt;
+    let days: HashMap<_, _> = futures::stream::iter((0..days).map(day_events))
+        .buffer_unordered(6)
+        .filter_map(|(day, events)| async move { (!events.is_empty()).then_some((day, events)) })
+        .collect()
+        .await;
     Ok(days)
 }
 
@@ -508,7 +518,7 @@ async fn open(conn: &zbus::Connection, uid: &str, method: &str) -> zbus::Result<
         .await?;
     // The path comes as a string, not an object path.
     let (path, bus): (String, String) = reply.body().deserialize()?;
-    let path = OwnedObjectPath::try_from(path).map_err(zbus::Error::from)?;
+    let path = OwnedObjectPath::try_from(path)?;
     conn.call_method(Some(bus.as_str()), &path, Some("org.gnome.evolution.dataserver.Calendar"), "Open", &())
         .await?;
     Ok((bus, path))
@@ -518,11 +528,16 @@ async fn open(conn: &zbus::Connection, uid: &str, method: &str) -> zbus::Result<
 /// a repeating event's start counts only for its time of day.
 fn parse(ics: &str, tz: &TimeZone) -> Vec<Event> {
     // Long lines go on in lines that start with a space.
-    let unfolded = ics.replace("\r\n ", "").replace("\n ", "").replace('\r', "");
+    let unfolded = ics
+        .replace("\r\n ", "")
+        .replace("\r\n\t", "")
+        .replace("\n ", "")
+        .replace("\n\t", "")
+        .replace('\r', "");
     let mut events = Vec::new();
     let mut current: Option<Event> = None;
     // Components inside the event (alarms…) have SUMMARYs of their own.
-    let mut depth = 0;
+    let mut depth: usize = 0;
     let mut texts = String::new();
     // An all-day event's start and end dates, and how it repeats.
     let mut all_day: (Option<civil::Date>, Option<civil::Date>, Option<&'static str>) = (None, None, None);
@@ -554,7 +569,7 @@ fn parse(ics: &str, tz: &TimeZone) -> Vec<Event> {
                 }
             }
             _ if current.is_some() && line.starts_with("BEGIN:") => depth += 1,
-            _ if current.is_some() && line.starts_with("END:") => depth -= 1,
+            _ if current.is_some() && line.starts_with("END:") => depth = depth.saturating_sub(1),
             _ if depth > 0 => {}
             _ => {
                 let Some(event) = current.as_mut() else { continue };
@@ -648,7 +663,15 @@ fn time(value: &str, params: &str, tz: &TimeZone) -> Option<civil::Time> {
         let zoned: ZonedDateTime = local.to_zoned_datetime(TimeZone::UTC).ok()?.with_time_zone(tz.clone());
         return Some(zoned.time());
     }
-    // ponytail: a TZID other than ours is read as local time; convert with jiff's tzdb if that matters.
+    if let Some(tzid) = params
+        .split(';')
+        .find_map(|part| part.strip_prefix("TZID="))
+        .map(|s| s.trim_matches('"'))
+        && let Ok(event_tz) = TimeZone::get(tzid)
+        && let Ok(zoned) = local.to_zoned_datetime(event_tz)
+    {
+        return Some(zoned.with_time_zone(tz.clone()).time());
+    }
     Some(local.time())
 }
 
@@ -669,8 +692,9 @@ mod tests {
         let events = parse(ics, &TimeZone::UTC);
         assert_eq!(events.len(), 2);
         assert_eq!(events[0].summary, "Sprint review, team");
-        assert_eq!(events[0].start, Some(civil::time(14, 0, 0, 0)));
-        assert_eq!(events[0].end, Some(civil::time(15, 0, 0, 0)));
+        // 2026-10-29 is CET (UTC+1), so 14:00–15:00 Europe/Budapest is 13:00–14:00 UTC.
+        assert_eq!(events[0].start, Some(civil::time(13, 0, 0, 0)));
+        assert_eq!(events[0].end, Some(civil::time(14, 0, 0, 0)));
         assert_eq!(events[0].location, "Meet");
         assert_eq!(events[1].start, None);
     }

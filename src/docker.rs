@@ -155,7 +155,16 @@ pub fn terminal_in(folder: &str) {
         && let Some(cmd) = crate::platform::commands::resolve(crate::platform::commands::Action::Terminal)
         && let Some((term, _)) = cmd.split_first()
     {
-        crate::host::spawn(term, &["--working-directory", folder]);
+        let base = std::path::Path::new(term).file_name().and_then(|n| n.to_str()).unwrap_or(term);
+        match base {
+            "konsole" | "qterminal" => crate::host::spawn(term, &["--workdir", folder]),
+            "kitty" => crate::host::spawn(term, &["--directory", folder]),
+            "xdg-terminal-exec" => {
+                let flag = format!("--dir={folder}");
+                crate::host::spawn(term, &[flag.as_str()]);
+            }
+            _ => crate::host::spawn(term, &["--working-directory", folder]),
+        }
     }
 }
 

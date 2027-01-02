@@ -98,38 +98,51 @@ pub fn parse_backup_timers(out: &str, now: Timestamp) -> Vec<Source> {
         .collect()
 }
 
-/// Scans all local backup & snapshot sources.
+/// Scans all local backup & snapshot sources concurrently.
 pub async fn scan(custom_cmd: String) -> Vec<Source> {
     let now = Timestamp::now();
     let mut sources = Vec::new();
 
     // Listed on the host (a sandbox doesn't see them), quietly where there are none.
     let timeshift = "ls -1 /run/timeshift/backup/timeshift/snapshots /timeshift/snapshots 2>/dev/null; true";
-    if let Ok(listing) = crate::host::output("sh", &["-c", timeshift], 4).await {
+    let cmd = custom_cmd.trim().to_string();
+    let ts_args = ["-c", timeshift];
+    let snap_args = ["--iso", "--csvout", "list"];
+    let sys_args = ["list-timers", "--all", "--output=json"];
+    let user_args = ["--user", "list-timers", "--all", "--output=json"];
+    let (ts_res, snap_res, sys_timers, user_timers, custom_res) = tokio::join!(
+        crate::host::output("sh", &ts_args, 4),
+        crate::host::output("snapper", &snap_args, 4),
+        crate::host::output("systemctl", &sys_args, 4),
+        crate::host::output("systemctl", &user_args, 4),
+        async {
+            if cmd.is_empty() {
+                None
+            } else {
+                Some(crate::host::output("sh", &["-c", cmd.as_str()], 6).await)
+            }
+        }
+    );
+
+    if let Ok(listing) = ts_res {
         sources.extend(parse_timeshift(&listing, now));
     }
 
-    if let Ok(out) = crate::host::output("snapper", &["--csvout", "list"], 4).await {
+    if let Ok(out) = snap_res {
         sources.extend(parse_snapper_csv(&out, now));
     }
 
-    for args in [
-        &["list-timers", "--all", "--output=json"][..],
-        &["--user", "list-timers", "--all", "--output=json"][..],
-    ] {
-        if let Ok(out) = crate::host::output("systemctl", args, 4).await {
-            for s in parse_backup_timers(&out, now) {
-                if !sources.iter().any(|existing| existing.label == s.label) {
-                    sources.push(s);
-                }
+    for out in [sys_timers, user_timers].into_iter().flatten() {
+        for s in parse_backup_timers(&out, now) {
+            if !sources.iter().any(|existing| existing.label == s.label) {
+                sources.push(s);
             }
         }
     }
 
-    let cmd = custom_cmd.trim();
-    if !cmd.is_empty() {
+    if let Some(res) = custom_res {
         // Succeeding: fresh, with its first line; failing: stale, with why.
-        let (age_hours, detail) = match crate::host::output("sh", &["-c", cmd], 6).await {
+        let (age_hours, detail) = match res {
             Ok(out) => (Some(0), out.lines().next().unwrap_or_default().trim().to_string()),
             Err(err) => (None, err.lines().next().unwrap_or("—").to_string()),
         };

@@ -45,11 +45,34 @@ pub fn fold(s: &str) -> String {
 
 fn application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        push_unique(PathBuf::from(data_home).join("applications"));
+    }
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-        dirs.push(home.join(".local/share/applications"));
-        dirs.push(home.join(".local/share/flatpak/exports/share/applications"));
+        push_unique(home.join(".local/share/applications"));
+        push_unique(home.join(".local/share/flatpak/exports/share/applications"));
     }
     let prefix = if crate::host::in_flatpak() { "/run/host" } else { "" };
+    if let Some(data_dirs) = std::env::var_os("XDG_DATA_DIRS").filter(|v| !v.is_empty()) {
+        for base in std::env::split_paths(&data_dirs) {
+            if base.as_os_str().is_empty() {
+                continue;
+            }
+            let apps = base.join("applications");
+            if prefix.is_empty() || apps.starts_with("/run/host") {
+                push_unique(apps);
+            } else if let Some(s) = apps.to_str()
+                && s.starts_with('/')
+            {
+                push_unique(PathBuf::from(format!("{prefix}{s}")));
+            }
+        }
+    }
     for p in [
         "/usr/local/share/applications",
         "/usr/share/applications",
@@ -61,7 +84,7 @@ fn application_dirs() -> Vec<PathBuf> {
         } else {
             PathBuf::from(format!("{prefix}{p}"))
         };
-        dirs.push(full);
+        push_unique(full);
     }
     dirs
 }

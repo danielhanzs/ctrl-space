@@ -27,6 +27,8 @@ const CARD_ROW_H: f32 = 44.0;
 const CARD_GAP: f32 = 6.0;
 const STACK_PAD: f32 = 8.0;
 
+type OutputGeometry = ((u32, u32), widgets::SafeInsets, IcedOutput, Option<String>);
+
 #[derive(Debug, Clone)]
 pub(super) struct OutputEntry {
     pub name: String,
@@ -41,6 +43,7 @@ pub(super) struct AppliedSurface {
     left: i32,
     top: i32,
     width: u32,
+    max_height: i32,
     layer: u8,
     click_through: bool,
     output_key: Option<String>,
@@ -356,14 +359,31 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for StackBoard {
     ) {
         let bounds = layout.bounds();
         let measured = Self::screen(bounds);
-        // Only until measured: once known a mismatch would publish on every
-        // event (each one a rebuild of every surface); resizes come as WindowResized.
-        if !self.bounds_measured {
+        // Only until measured and never during RedrawRequested (publishing
+        // mid-redraw re-enters build_user_interfaces without reconfiguring
+        // the tiny-skia surface); resizes come as WindowResized.
+        let is_redraw = matches!(event, Event::Window(iced::window::Event::RedrawRequested(_)));
+        if !self.bounds_measured && !is_redraw {
             shell.publish(Message::DesktopBounds(measured.0, measured.1));
         }
 
         let drag = tree.state.downcast_mut::<DragState>();
         let pos = cursor.position_in(bounds);
+
+        if matches!(event, Event::Window(iced::window::Event::Unfocused)) {
+            if !matches!(*drag, DragState::Idle) {
+                *drag = DragState::Idle;
+                shell.request_redraw();
+            }
+            return;
+        }
+        if matches!(event, Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))) && pos.is_none() {
+            if !matches!(*drag, DragState::Idle) {
+                *drag = DragState::Idle;
+                shell.request_redraw();
+            }
+            return;
+        }
 
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
@@ -842,17 +862,35 @@ impl App {
         }
     }
 
-    pub(super) fn primary_output_name(&self) -> Option<String> {
+    fn primary_output_name_str(&self) -> Option<&str> {
         self.desktop_outputs
             .iter()
             .find(|o| o.position == (0, 0))
             .or_else(|| self.desktop_outputs.first())
-            .map(|o| o.name.clone())
+            .map(|o| o.name.as_str())
+    }
+
+    pub(super) fn primary_output_name(&self) -> Option<String> {
+        self.primary_output_name_str().map(str::to_string)
     }
 
     pub(super) fn refresh_output_insets(&mut self) {
-        let panels = cosmic::applet::cosmic_panel_config::CosmicPanelContainerConfig::load()
-            .unwrap_or_else(|(_, partial)| partial);
+        use std::sync::{LazyLock, Mutex};
+        type CachedPanels = (Instant, cosmic::applet::cosmic_panel_config::CosmicPanelContainerConfig);
+        static CACHE: LazyLock<Mutex<Option<CachedPanels>>> = LazyLock::new(|| Mutex::new(None));
+        let panels = {
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((at, cfg)) = guard.as_ref()
+                && at.elapsed() < Duration::from_secs(15)
+            {
+                cfg.clone()
+            } else {
+                let loaded = cosmic::applet::cosmic_panel_config::CosmicPanelContainerConfig::load()
+                    .unwrap_or_else(|(_, partial)| partial);
+                *guard = Some((Instant::now(), loaded.clone()));
+                loaded
+            }
+        };
         self.panel_insets = widgets::panel_insets_from(&panels, &self.core.applet.output_name);
         for entry in &mut self.desktop_outputs {
             entry.insets = widgets::panel_insets_from(&panels, &entry.name);
@@ -860,12 +898,8 @@ impl App {
     }
 
     /// Pure in-memory lookup (zero disk I/O so per-frame view/draw calls stay fast).
-    pub(super) fn output_geometry(
-        &self,
-        output: Option<&str>,
-    ) -> Option<((u32, u32), widgets::SafeInsets, IcedOutput, Option<String>)> {
-        let primary = self.primary_output_name();
-        let resolved = output.or(primary.as_deref());
+    pub(super) fn output_geometry(&self, output: Option<&str>) -> Option<OutputGeometry> {
+        let resolved = output.or_else(|| self.primary_output_name_str());
         if let Some(name) = resolved {
             if let Some(entry) = self.desktop_outputs.iter().find(|o| o.name == name) {
                 return Some((
@@ -894,10 +928,15 @@ impl App {
     }
 
     /// An output's size and panel insets (`None`: the primary one), or the
-    /// screen's while that output isn't known.
+    /// screen's while that output isn't known (zero allocations).
     pub(super) fn geometry_or_screen(&self, output: Option<&str>) -> ((u32, u32), widgets::SafeInsets) {
-        self.output_geometry(output)
-            .map_or((self.screen, self.panel_insets), |(scr, insets, ..)| (scr, insets))
+        let Some(name) = output.or_else(|| self.primary_output_name_str()) else {
+            return (self.screen, self.panel_insets);
+        };
+        self.desktop_outputs
+            .iter()
+            .find(|o| o.name == name)
+            .map_or((self.screen, self.panel_insets), |entry| (entry.size, entry.insets))
     }
 
     /// The same for a change made in the editor, by the size it measured.
@@ -982,20 +1021,22 @@ impl App {
             };
             let click_through = s.click_through && !editing && eff_layer != WidgetLayer::Bottom;
             let input_zone = if click_through { Some(Vec::new()) } else { None };
+            let max_h_i = (scr.1 as i32 - insets.bottom - top - gap as i32).max(120);
+            let max_h = max_h_i as f32;
             let next = AppliedSurface {
                 left,
                 top,
                 width,
+                max_height: max_h_i,
                 layer: layer_code(layer),
                 click_through,
                 output_key,
             };
-            let max_h = (scr.1 as i32 - insets.bottom - top - gap as i32).max(120) as f32;
 
             let existing = self.widget_surfaces.iter().find(|(_, sid)| **sid == s.id).map(|(id, _)| *id);
             if let Some(id) = existing {
                 let prev = self.widget_applied.get(&id).cloned();
-                if prev.as_ref().is_some_and(|p| p.output_key != next.output_key) {
+                if prev.as_ref().is_some_and(|p| p.output_key != next.output_key || (p.max_height - next.max_height).abs() >= 1) {
                     self.widget_surfaces.remove(&id);
                     self.widget_applied.remove(&id);
                     tasks.push(destroy_layer_surface::<cosmic::Action<Message>>(id));

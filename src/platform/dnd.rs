@@ -3,7 +3,7 @@
 //! Do Not Disturb (DND) backend across COSMIC, KDE Plasma
 //! (`org.freedesktop.Notifications` Inhibit), swaync, mako, and dunst.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::LazyLock;
 
 use super::{Desktop, commands::on_path, env};
 
@@ -17,7 +17,8 @@ pub enum DndBackend {
     Dunst,
 }
 
-static KDE_INHIBIT_COOKIE: AtomicU32 = AtomicU32::new(0);
+static KDE_INHIBIT: LazyLock<tokio::sync::Mutex<Option<u32>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(None));
 
 pub fn backend_for(desktop: Desktop, have: &dyn Fn(&str) -> bool) -> Option<DndBackend> {
     match desktop {
@@ -32,7 +33,8 @@ pub fn backend_for(desktop: Desktop, have: &dyn Fn(&str) -> bool) -> Option<DndB
 }
 
 pub fn backend() -> Option<DndBackend> {
-    backend_for(env().desktop, &on_path)
+    static BACKEND: std::sync::OnceLock<Option<DndBackend>> = std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| backend_for(env().desktop, &on_path))
 }
 
 pub async fn read() -> Option<bool> {
@@ -90,8 +92,9 @@ pub async fn set(on: bool) {
             let Ok(conn) = crate::bus::session().await else {
                 return;
             };
+            let mut guard = KDE_INHIBIT.lock().await;
             if on {
-                if KDE_INHIBIT_COOKIE.load(Ordering::SeqCst) != 0 {
+                if guard.is_some() {
                     return;
                 }
                 let hints: std::collections::HashMap<&str, zbus::Variant<'_>> =
@@ -107,21 +110,18 @@ pub async fn set(on: bool) {
                     .await
                     && let Ok(cookie) = reply.body().deserialize::<u32>()
                 {
-                    KDE_INHIBIT_COOKIE.store(cookie, Ordering::SeqCst);
+                    *guard = Some(cookie);
                 }
-            } else {
-                let cookie = KDE_INHIBIT_COOKIE.swap(0, Ordering::SeqCst);
-                if cookie != 0 {
-                    _ = conn
-                        .call_method(
-                            Some("org.freedesktop.Notifications"),
-                            "/org/freedesktop/Notifications",
-                            Some("org.freedesktop.Notifications"),
-                            "UnInhibit",
-                            &(cookie,),
-                        )
-                        .await;
-                }
+            } else if let Some(cookie) = guard.take() {
+                _ = conn
+                    .call_method(
+                        Some("org.freedesktop.Notifications"),
+                        "/org/freedesktop/Notifications",
+                        Some("org.freedesktop.Notifications"),
+                        "UnInhibit",
+                        &(cookie,),
+                    )
+                    .await;
             }
         }
         Some(DndBackend::Xfce) => {

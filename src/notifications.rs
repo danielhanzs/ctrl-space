@@ -132,7 +132,7 @@ pub fn due(snoozed: &mut Vec<Notification>, now: SystemTime) -> Vec<Notification
 /// Notifications by app, newest first; the apps by their newest.
 pub fn groups(list: &[Notification]) -> Vec<Vec<&Notification>> {
     let mut sorted: Vec<&Notification> = list.iter().collect();
-    sorted.sort_by(|a, b| b.time.cmp(&a.time));
+    sorted.sort_by_key(|n| std::cmp::Reverse(n.time));
     let mut groups: Vec<Vec<&Notification>> = Vec::new();
     for n in sorted {
         match groups.iter_mut().find(|g| g[0].app == n.app) {
@@ -145,6 +145,7 @@ pub fn groups(list: &[Notification]) -> Vec<Vec<&Notification>> {
 
 fn history_file() -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| {
             std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/state"))
@@ -157,7 +158,7 @@ pub fn load() -> Vec<Notification> {
     let Some(file) = history_file() else {
         return Vec::new();
     };
-    let Ok(data) = std::fs::read(file) else {
+    let Ok(data) = crate::config::read_regular_bounded(&file, 4 * 1024 * 1024) else {
         return Vec::new();
     };
     let mut notifications: Vec<Notification> = serde_json::from_slice(&data).unwrap_or_default();
@@ -304,7 +305,14 @@ async fn daemon() -> Option<NotificationsAppletProxy<'static>> {
     DAEMON
         .get_or_init(|| async {
             let fd: RawFd = std::env::var("COSMIC_NOTIFICATIONS").ok()?.parse().ok()?;
-            let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+            if fd <= 2 || !crate::workspaces::is_unix_socket(fd) {
+                return None;
+            }
+            // SAFETY: validated as a non-stdio Unix socket fd handed down by the panel.
+            // Cloning sets O_CLOEXEC and closes the original fd so child processes don't inherit it.
+            let raw = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+            let stream = raw.try_clone().ok()?;
+            drop(raw);
             let conn = Builder::unix_stream(stream).p2p().build().await.ok()?;
             NotificationsAppletProxy::new(&conn).await.ok()
         })
@@ -312,21 +320,17 @@ async fn daemon() -> Option<NotificationsAppletProxy<'static>> {
         .clone()
 }
 
+type ParsedNotification = (Notification, Option<String>, Option<String>);
+
+type NotifyCallArgs<'a> = (&'a str, u32, &'a str, &'a str, &'a str, Vec<&'a str>, HashMap<&'a str, Variant<'a>>, i32);
+
 /// Builds a `Notification` from a `org.freedesktop.Notifications.Notify`
 /// method call body (`app_name, replaces_id, app_icon, summary, body,
 /// actions, hints, expire_timeout`). Icon lookup on disk is left to the caller
 /// so this function stays fast and pure.
-fn notification_from_call(body: &zbus::message::Body) -> Option<(Notification, Option<String>, Option<String>)> {
-    let (app_name, replaces_id, app_icon_arg, summary, body_text, actions, hints, _timeout): (
-        &str,
-        u32,
-        &str,
-        &str,
-        &str,
-        Vec<&str>,
-        HashMap<&str, Variant<'_>>,
-        i32,
-    ) = body.deserialize().ok()?;
+fn notification_from_call(body: &zbus::message::Body) -> Option<ParsedNotification> {
+    let (app_name, replaces_id, app_icon_arg, summary, body_text, actions, hints, _timeout): NotifyCallArgs<'_> =
+        body.deserialize().ok()?;
     let actions = actions
         .chunks(2)
         .filter_map(|pair| match pair {
@@ -424,7 +428,8 @@ async fn monitor_notifications(session: zbus::Connection, output: &mut mpsc::Sen
             None => None,
         };
         let mut mon_stream = zbus::MessageStream::from(&monitor_conn);
-        let mut pending: HashMap<u32, (Notification, Option<String>, Option<String>)> = HashMap::new();
+        let mut pending: HashMap<(String, u32), ParsedNotification> = HashMap::new();
+        let mut owner_rebind = false;
         loop {
             tokio::select! {
                 msg = mon_stream.next() => {
@@ -434,17 +439,19 @@ async fn monitor_notifications(session: zbus::Connection, output: &mut mpsc::Sen
                         zbus::message::Type::MethodCall => {
                             if hdr.interface().is_some_and(|i| i.as_str() == "org.freedesktop.Notifications")
                                 && hdr.member().is_some_and(|m| m.as_str() == "Notify")
+                                && let Some(sender) = hdr.sender().map(|s| s.to_string())
                                 && let Some(parsed) = notification_from_call(&msg.body())
                             {
                                 if pending.len() > 256 {
                                     pending.clear();
                                 }
-                                pending.insert(hdr.primary().serial_num().get(), parsed);
+                                pending.insert((sender, hdr.primary().serial_num().get()), parsed);
                             }
                         }
                         zbus::message::Type::MethodReturn => {
                             if let Some(reply_serial) = hdr.reply_serial()
-                                && let Some((mut n, entry, image)) = pending.remove(&reply_serial.get())
+                                && let Some(dest) = hdr.destination().map(|d| d.to_string())
+                                && let Some((mut n, entry, image)) = pending.remove(&(dest, reply_serial.get()))
                                 && let Ok(id) = msg.body().deserialize::<u32>()
                             {
                                 n.id = id;
@@ -458,8 +465,8 @@ async fn monitor_notifications(session: zbus::Connection, output: &mut mpsc::Sen
                     }
                 }
                 sig = closed.next() => {
-                    if let Some(sig) = sig
-                        && let Ok(args) = sig.args()
+                    let Some(sig) = sig else { break };
+                    if let Ok(args) = sig.args()
                         && output.send(Event::Closed(args.id)).await.is_err()
                     {
                         return;
@@ -471,13 +478,23 @@ async fn monitor_notifications(session: zbus::Connection, output: &mut mpsc::Sen
                         None => futures::future::pending().await,
                     }
                 } => {
-                    if changed.is_some() {
-                        // Daemon owner changed: rebuild monitor with new sender rule.
-                        break;
+                    match changed {
+                        Some(_) => {
+                            // Daemon owner changed: rebuild monitor with new sender rule.
+                            owner_rebind = true;
+                            break;
+                        }
+                        None => owner_changed = None,
                     }
                 }
             }
         }
+        let delay = if owner_rebind {
+            std::time::Duration::from_millis(250)
+        } else {
+            std::time::Duration::from_secs(2)
+        };
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -529,50 +546,56 @@ fn app_icon(app: &str, desktop_entry: Option<&str>, icon: &str, image: Option<&s
     [Some(icon), image]
         .into_iter()
         .flatten()
-        .map(|icon| icon.strip_prefix("file://").unwrap_or(icon))
+        .filter_map(|icon| {
+            if icon.starts_with("file://") {
+                url::Url::parse(icon)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .and_then(|p| p.into_os_string().into_string().ok())
+            } else {
+                Some(icon.to_string())
+            }
+        })
         .find(|icon| {
             !icon.is_empty() && (!icon.starts_with('/') || std::path::Path::new(icon).exists())
         })
         .unwrap_or_default()
-        .to_owned()
 }
 
 /// An app's icon from its desktop entry: by the entry's name, which apps
 /// may say, or by the app's name.
 fn desktop_icon(app: &str, desktop_entry: Option<&str>) -> Option<String> {
-    use std::{collections::HashMap, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
     struct Entry {
         id: String,
         name: String,
         wm_class: String,
         icon: String,
     }
-    static ENTRIES: Mutex<Option<(std::time::Instant, Vec<Entry>)>> = Mutex::new(None);
-    // Only what was found: an app installed later may have its entry then.
-    static FOUND: Mutex<Option<HashMap<(String, Option<String>), Option<String>>>> =
-        Mutex::new(None);
+    type EntryCache = Option<(std::time::Instant, Arc<Vec<Entry>>)>;
+    type FoundCache = Option<HashMap<(String, Option<String>), Option<String>>>;
+    static ENTRIES: Mutex<EntryCache> = Mutex::new(None);
+    static FOUND: Mutex<FoundCache> = Mutex::new(None);
 
-    let key = (app.to_owned(), desktop_entry.map(str::to_owned));
-    if let Some(found) = FOUND.lock().ok()?.get_or_insert_default().get(&key) {
-        return found.clone();
-    }
-    if let Ok(mut map) = FOUND.lock()
-        && let Some(m) = map.as_mut()
-        && m.len() >= 512
-    {
-        m.clear();
-    }
-    let mut entries = ENTRIES.lock().ok()?;
-    // Read again a minute on, for apps installed since.
-    if entries.as_ref().is_some_and(|(at, _)| at.elapsed() > std::time::Duration::from_secs(60)) {
-        *entries = None;
-    }
-    let (_, entries) = entries.get_or_insert_with(|| (std::time::Instant::now(), {
+    // Refresh desktop entries every 60s outside the lock, invalidating cached lookups when refreshed.
+    let stale = ENTRIES
+        .lock()
+        .ok()?
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() > std::time::Duration::from_secs(60));
+    if stale {
         let home = std::env::var("HOME").unwrap_or_default();
         let data_home = std::env::var("XDG_DATA_HOME")
-            .unwrap_or_else(|_| format!("{home}/.local/share"));
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| format!("{home}/.local/share"));
         let data_dirs = std::env::var("XDG_DATA_DIRS")
-            .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
         let dirs = std::iter::once(data_home)
             .chain(data_dirs.split(':').map(str::to_owned))
             .chain([
@@ -581,7 +604,7 @@ fn desktop_icon(app: &str, desktop_entry: Option<&str>) -> Option<String> {
                 // the host's, from a Flatpak sandbox
                 "/run/host/usr/share".to_owned(),
             ]);
-        let mut entries = Vec::new();
+        let mut scanned = Vec::new();
         for dir in dirs {
             let Ok(files) = std::fs::read_dir(format!("{dir}/applications")) else {
                 continue;
@@ -592,19 +615,10 @@ fn desktop_icon(app: &str, desktop_entry: Option<&str>) -> Option<String> {
                     continue;
                 }
                 const MAX_DESKTOP_BYTES: u64 = 256 * 1024;
-                let Ok(f) = std::fs::File::open(&path) else {
+                // Follow symlinks: Flatpak/NixOS exported `.desktop` files are symlinks.
+                let Ok(text) = crate::config::read_file_string(&path, MAX_DESKTOP_BYTES) else {
                     continue;
                 };
-                if !f.metadata().is_ok_and(|m| m.is_file() && m.len() <= MAX_DESKTOP_BYTES) {
-                    continue;
-                }
-                use std::io::Read;
-                let mut text = String::new();
-                if f.take(MAX_DESKTOP_BYTES + 1).read_to_string(&mut text).is_err()
-                    || text.len() as u64 > MAX_DESKTOP_BYTES
-                {
-                    continue;
-                }
                 let mut entry = Entry {
                     id: path.file_stem().unwrap_or_default().to_string_lossy().to_lowercase(),
                     name: String::new(),
@@ -620,20 +634,31 @@ fn desktop_icon(app: &str, desktop_entry: Option<&str>) -> Option<String> {
                 {
                     match line.split_once('=') {
                         Some(("Name", value)) => entry.name = value.trim().to_lowercase(),
-                        Some(("StartupWMClass", value)) => {
-                            entry.wm_class = value.trim().to_lowercase()
-                        }
+                        Some(("StartupWMClass", value)) => entry.wm_class = value.trim().to_lowercase(),
                         Some(("Icon", value)) => entry.icon = value.trim().to_owned(),
                         _ => {}
                     }
                 }
                 if !entry.icon.is_empty() {
-                    entries.push(entry);
+                    scanned.push(entry);
                 }
             }
         }
-        entries
-    }));
+        if let Ok(mut guard) = ENTRIES.lock() {
+            *guard = Some((std::time::Instant::now(), Arc::new(scanned)));
+        }
+        if let Ok(mut map) = FOUND.lock()
+            && let Some(m) = map.as_mut()
+        {
+            m.clear();
+        }
+    }
+
+    let key = (app.to_owned(), desktop_entry.map(str::to_owned));
+    if let Some(found) = FOUND.lock().ok()?.get_or_insert_default().get(&key) {
+        return found.clone();
+    }
+    let entries = ENTRIES.lock().ok()?.as_ref()?.1.clone();
     let app = app.trim().to_lowercase();
     let wanted = desktop_entry.map(|e| e.trim_end_matches(".desktop").to_lowercase());
     let found = wanted
@@ -655,8 +680,12 @@ fn desktop_icon(app: &str, desktop_entry: Option<&str>) -> Option<String> {
                 .or_else(|| entries.iter().find(|e| e.id.rsplit('.').next() == Some(&dashed)))
         })
         .map(|e| e.icon.clone());
-    if found.is_some() {
-        FOUND.lock().ok()?.get_or_insert_default().insert(key, found.clone());
+    if let Ok(mut guard) = FOUND.lock() {
+        let map = guard.get_or_insert_default();
+        if map.len() >= 512 {
+            map.clear();
+        }
+        map.insert(key, found.clone());
     }
     found
 }
@@ -690,10 +719,10 @@ fn plain(body: &str) -> String {
 
 /// Run an action, `default` being a click on the notification.
 pub async fn invoke(id: u32, action: String) {
-    if let Some(daemon) = daemon().await {
-        if let Err(err) = daemon.invoke_action(id, action).await {
-            tracing::warn!("cannot run notification action: {err}");
-        }
+    if let Some(daemon) = daemon().await
+        && let Err(err) = daemon.invoke_action(id, action).await
+    {
+        tracing::warn!("cannot run notification action: {err}");
     }
 }
 

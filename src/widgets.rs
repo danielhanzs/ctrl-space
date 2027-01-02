@@ -41,28 +41,28 @@ struct WidgetsService {
 #[zbus::interface(name = "io.github.danielhanzs.CosmicExtAppletCtrlSpace.Widgets")]
 impl WidgetsService {
     async fn toggle_edit(&mut self) {
-        _ = self.tx.try_send(Command::ToggleEdit);
+        _ = self.tx.send(Command::ToggleEdit).await;
     }
 
     async fn toggle_fullscreen(&mut self, keyed: bool) {
-        _ = self.tx.try_send(Command::ToggleFullscreen(keyed));
+        _ = self.tx.send(Command::ToggleFullscreen(keyed)).await;
     }
 
     async fn close_fullscreen(&mut self) {
-        _ = self.tx.try_send(Command::CloseFullscreen);
+        _ = self.tx.send(Command::CloseFullscreen).await;
     }
 
     async fn sync(&mut self) {
-        _ = self.tx.try_send(Command::Sync);
+        _ = self.tx.send(Command::Sync).await;
     }
 
     async fn set_popup_open(&mut self, open: bool) {
-        _ = self.tx.try_send(Command::PopupOpen(open));
+        _ = self.tx.send(Command::PopupOpen(open)).await;
     }
 
     async fn set_notifications(&mut self, json: String) {
         if let Some(list) = notifications::decode_sync(&json) {
-            _ = self.tx.try_send(Command::Notifications(list));
+            _ = self.tx.send(Command::Notifications(list)).await;
         }
     }
 
@@ -249,8 +249,8 @@ pub fn spawned_for_test() -> bool {
 
 pub fn subscription(standalone: bool) -> Subscription<Command> {
     Subscription::run_with(standalone, |&standalone| {
-        stream::channel(8, async move |mut out: mpsc::Sender<Command>| {
-            let (tx, mut rx) = mpsc::channel(8);
+        stream::channel(32, async move |mut out: mpsc::Sender<Command>| {
+            let (tx, mut rx) = mpsc::channel(32);
             let served = async {
                 let bus = crate::bus::session().await?;
                 bus.object_server().at(PATH, WidgetsService { tx }).await?;
@@ -300,7 +300,8 @@ pub fn applet_subscription() -> Subscription<AppletEvent> {
             else {
                 return futures::future::pending().await;
             };
-            while let Some(Ok(msg)) = stream.next().await {
+            while let Some(res) = stream.next().await {
+                let Ok(msg) = res else { continue };
                 let header = msg.header();
                 let event = match header.member().map(|m| m.as_str()) {
                     Some("NotificationsWanted") => Some(AppletEvent::NotificationsWanted),
@@ -311,10 +312,10 @@ pub fn applet_subscription() -> Subscription<AppletEvent> {
                         .map(|(kind, key, arg)| AppletEvent::NotificationCommand { kind, key, arg }),
                     _ => None,
                 };
-                if let Some(event) = event {
-                    if out.send(event).await.is_err() {
-                        return;
-                    }
+                if let Some(event) = event
+                    && out.send(event).await.is_err()
+                {
+                    return;
                 }
             }
             futures::future::pending().await
@@ -380,6 +381,11 @@ fn spawn_daemon(open_edit: bool, open_fullscreen: bool, keyed: bool) {
         tracing::warn!("cannot determine current executable to launch widgets daemon");
         return;
     };
+    let exe_str = exe.to_string_lossy();
+    let exe = exe_str
+        .strip_suffix(" (deleted)")
+        .map(std::path::PathBuf::from)
+        .unwrap_or(exe);
     let mut cmd = ProcessCommand::new(exe);
     cmd.env_remove("WAYLAND_SOCKET");
     // The applet's own connection to the compositor (see `workspaces::run`):
@@ -406,8 +412,13 @@ fn spawn_daemon(open_edit: bool, open_fullscreen: bool, keyed: bool) {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Err(err) = cmd.spawn() {
-        tracing::warn!("failed to spawn desktop widgets daemon: {err}");
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                _ = child.wait();
+            });
+        }
+        Err(err) => tracing::warn!("failed to spawn desktop widgets daemon: {err}"),
     }
 }
 
@@ -418,8 +429,22 @@ pub fn ensure_running(open_edit: bool) {
     if crate::host::in_flatpak() {
         return;
     }
+    let method = if open_edit { "ToggleEdit" } else { "Ping" };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(async move {
+            let call = async {
+                let bus = crate::bus::session().await?;
+                bus.call_method(Some(NAME), PATH, Some(NAME), method, &()).await?;
+                zbus::Result::Ok(())
+            };
+            if !matches!(tokio::time::timeout(std::time::Duration::from_millis(600), call).await, Ok(Ok(()))) {
+                spawn_daemon(open_edit, false, false);
+            }
+        });
+        return;
+    }
     std::thread::spawn(move || {
-        if !try_call(if open_edit { "ToggleEdit" } else { "Ping" }, &()) {
+        if !try_call(method, &()) {
             spawn_daemon(open_edit, false, false);
         }
     });
@@ -563,14 +588,18 @@ mod tests {
         use cosmic::applet::cosmic_panel_config::{
             CosmicPanelConfig, CosmicPanelContainerConfig, CosmicPanelOuput,
         };
-        let mut panel = CosmicPanelConfig::default();
-        panel.name = "Panel".into();
-        panel.output = CosmicPanelOuput::Name("HDMI-A-1".into());
-        panel.plugins_wings = Some((vec![], vec![crate::APP_ID.into()]));
+        let panel = CosmicPanelConfig {
+            name: "Panel".into(),
+            output: CosmicPanelOuput::Name("HDMI-A-1".into()),
+            plugins_wings: Some((vec![], vec![crate::APP_ID.into()])),
+            ..Default::default()
+        };
 
-        let mut dock = CosmicPanelConfig::default();
-        dock.name = "Dock".into();
-        dock.output = CosmicPanelOuput::All;
+        let dock = CosmicPanelConfig {
+            name: "Dock".into(),
+            output: CosmicPanelOuput::All,
+            ..Default::default()
+        };
 
         // Ctrl Space is on a panel fixed to HDMI-A-1 (even though Dock is on All) -> HDMI-A-1.
         let cfg = CosmicPanelContainerConfig {
@@ -579,7 +608,7 @@ mod tests {
         assert_eq!(fullscreen_output_from(&cfg).as_deref(), Some("HDMI-A-1"));
 
         // Ctrl Space's panel spans All outputs -> None (use active monitor).
-        let mut all_panel = panel.clone();
+        let mut all_panel = panel;
         all_panel.output = CosmicPanelOuput::All;
         let cfg_all = CosmicPanelContainerConfig {
             config_list: vec![all_panel, dock],

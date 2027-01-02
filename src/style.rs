@@ -76,7 +76,11 @@ fn ring(mut style: button::Style, focused: bool, t: &cosmic::Theme) -> button::S
 
 /// A tile: the accent when on, the plain button color when off.
 pub fn tile(on: bool) -> theme::Button {
-    custom(move |t, s| surface(t, on, s, true))
+    if on {
+        custom(|t, s| surface(t, true, s, true))
+    } else {
+        custom(|t, s| surface(t, false, s, true))
+    }
 }
 
 /// A tile lit up for a moment by a scene, `glow` from 0 to 1: a wash and
@@ -104,27 +108,33 @@ pub fn picked() -> theme::Button {
     })
 }
 
+fn segment_style(t: &cosmic::Theme, picked: bool, s: State) -> button::Style {
+    let cosmic = t.cosmic();
+    let mut style = if picked {
+        surface(t, true, s, false)
+    } else {
+        let mut style = button::Style::new();
+        style.background = match s {
+            State::Active | State::Disabled => None,
+            State::Hovered => Some(Background::Color(cosmic.text_button.hover.into())),
+            State::Pressed => Some(Background::Color(cosmic.text_button.pressed.into())),
+        };
+        style.text_color = Some(cosmic.button.on.into());
+        style.icon_color = style.text_color;
+        style
+    };
+    style.border_radius = cosmic.corner_radii.radius_xl.into();
+    style
+}
+
 /// One choice of a few side by side (the settings' segments): the accent
 /// when picked, otherwise only a hover, on the track's color.
 pub fn segment(picked: bool) -> theme::Button {
-    custom(move |t, s| {
-        let cosmic = t.cosmic();
-        let mut style = if picked {
-            surface(t, true, s, false)
-        } else {
-            let mut style = button::Style::new();
-            style.background = match s {
-                State::Active | State::Disabled => None,
-                State::Hovered => Some(Background::Color(cosmic.text_button.hover.into())),
-                State::Pressed => Some(Background::Color(cosmic.text_button.pressed.into())),
-            };
-            style.text_color = Some(cosmic.button.on.into());
-            style.icon_color = style.text_color;
-            style
-        };
-        style.border_radius = cosmic.corner_radii.radius_xl.into();
-        style
-    })
+    if picked {
+        custom(|t, s| segment_style(t, true, s))
+    } else {
+        custom(|t, s| segment_style(t, false, s))
+    }
 }
 
 /// The track the segments sit on.
@@ -196,26 +206,32 @@ pub fn card_button() -> theme::Button {
     })
 }
 
+fn window_tile_style(t: &cosmic::Theme, active: bool, s: State) -> button::Style {
+    let cosmic = t.cosmic();
+    let accent: Color = cosmic.accent_color().into();
+    let (background, edge, width): (Color, Color, f32) = match s {
+        State::Active | State::Disabled if active => (Color::from(cosmic.button.base).scale_alpha(0.4), accent, 1.5),
+        State::Active | State::Disabled => (Color::from(cosmic.button.base).scale_alpha(0.4), Color::from(cosmic.on_bg_color()).scale_alpha(0.12), 1.0),
+        State::Hovered => (cosmic.button.hover.into(), accent.scale_alpha(0.75), 1.5),
+        State::Pressed => (cosmic.button.pressed.into(), accent, 1.5),
+    };
+    let mut style = button::Style::new();
+    style.background = Some(Background::Color(background));
+    style.border_radius = 10.0.into();
+    style.border_width = width;
+    style.border_color = edge;
+    style.text_color = Some(cosmic.on_bg_color().into());
+    style
+}
+
 /// An open window's tile: edged, in the accent while it's the one in use
 /// or under the pointer.
 pub fn window_tile(active: bool) -> theme::Button {
-    custom(move |t, s| {
-        let cosmic = t.cosmic();
-        let accent: Color = cosmic.accent_color().into();
-        let (background, edge, width): (Color, Color, f32) = match s {
-            State::Active | State::Disabled if active => (Color::from(cosmic.button.base).scale_alpha(0.4), accent, 1.5),
-            State::Active | State::Disabled => (Color::from(cosmic.button.base).scale_alpha(0.4), Color::from(cosmic.on_bg_color()).scale_alpha(0.12), 1.0),
-            State::Hovered => (cosmic.button.hover.into(), accent.scale_alpha(0.75), 1.5),
-            State::Pressed => (cosmic.button.pressed.into(), accent, 1.5),
-        };
-        let mut style = button::Style::new();
-        style.background = Some(Background::Color(background));
-        style.border_radius = 10.0.into();
-        style.border_width = width;
-        style.border_color = edge;
-        style.text_color = Some(cosmic.on_bg_color().into());
-        style
-    })
+    if active {
+        custom(|t, s| window_tile_style(t, true, s))
+    } else {
+        custom(|t, s| window_tile_style(t, false, s))
+    }
 }
 
 /// What a small picture sits on (a window's, a copied image's): a faint
@@ -244,72 +260,96 @@ pub fn active_hover() -> theme::Button {
     })
 }
 
+fn icon_box_style(theme: &cosmic::Theme, lit: bool) -> cosmic::iced::widget::container::Style {
+    let cosmic = theme.cosmic();
+    let background: Color = if lit { cosmic.accent_color().into() } else { Color::from(cosmic.button.on).scale_alpha(0.08) };
+    let on = if lit { readable(background) } else { cosmic.button.on.into() };
+    cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(background)),
+        icon_color: Some(on),
+        text_color: Some(on),
+        border: cosmic::iced::Border { radius: cosmic.corner_radii.radius_s.into(), ..Default::default() },
+        ..Default::default()
+    }
+}
+
 /// A tile's icon on a little square of its own: the accent when lit (the
 /// medium contrast tiles), or a faint one.
 pub fn icon_box(lit: bool) -> theme::Container<'static> {
-    theme::Container::custom(move |theme| {
-        let cosmic = theme.cosmic();
-        let background: Color = if lit { cosmic.accent_color().into() } else { Color::from(cosmic.button.on).scale_alpha(0.08) };
-        let on = if lit { readable(background) } else { cosmic.button.on.into() };
-        cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(background)),
-            icon_color: Some(on),
-            text_color: Some(on),
-            border: cosmic::iced::Border { radius: cosmic.corner_radii.radius_s.into(), ..Default::default() },
-            ..Default::default()
-        }
-    })
+    if lit {
+        theme::Container::custom(|theme| icon_box_style(theme, true))
+    } else {
+        theme::Container::custom(|theme| icon_box_style(theme, false))
+    }
+}
+
+fn style_card_style(t: &cosmic::Theme, picked: bool, s: State) -> button::Style {
+    let cosmic = t.cosmic();
+    let component = &cosmic.button;
+    let base: Color = match s {
+        State::Active | State::Disabled => Color::from(component.base).scale_alpha(if picked { 0.9 } else { 0.55 }),
+        State::Hovered => component.hover.into(),
+        State::Pressed => component.pressed.into(),
+    };
+    let mut style = button::Style::new();
+    style.background = Some(Background::Color(base));
+    style.text_color = Some(component.on.into());
+    style.icon_color = Some(component.on.into());
+    style.border_radius = cosmic.corner_radii.radius_m.into();
+    style.border_width = if picked { 2.0 } else { 1.0 };
+    style.border_color = if picked { cosmic.accent_color().into() } else { cosmic.bg_divider().into() };
+    style
 }
 
 /// One of the tile-style picker cards on Appearance: framed with the
 /// accent when selected, subtle divider otherwise.
 pub fn style_card(picked: bool) -> theme::Button {
-    custom(move |t, s| {
-        let cosmic = t.cosmic();
-        let component = &cosmic.button;
-        let base: Color = match s {
-            State::Active | State::Disabled => Color::from(component.base).scale_alpha(if picked { 0.9 } else { 0.55 }),
-            State::Hovered => component.hover.into(),
-            State::Pressed => component.pressed.into(),
-        };
-        let mut style = button::Style::new();
-        style.background = Some(Background::Color(base));
-        style.text_color = Some(component.on.into());
-        style.icon_color = Some(component.on.into());
-        style.border_radius = cosmic.corner_radii.radius_m.into();
-        style.border_width = if picked { 2.0 } else { 1.0 };
-        style.border_color = if picked { cosmic.accent_color().into() } else { cosmic.bg_divider().into() };
-        style
-    })
+    if picked {
+        custom(|t, s| style_card_style(t, true, s))
+    } else {
+        custom(|t, s| style_card_style(t, false, s))
+    }
+}
+
+fn mini_tile_style(theme: &cosmic::Theme, lit: bool) -> cosmic::iced::widget::container::Style {
+    let cosmic = theme.cosmic();
+    let background: Color = if lit { cosmic.accent_button.base.into() } else { cosmic.button.base.into() };
+    let on = if lit { readable(background) } else { cosmic.button.on.into() };
+    cosmic::iced::widget::container::Style {
+        background: Some(Background::Color(background)),
+        text_color: Some(on),
+        icon_color: Some(on),
+        border: cosmic::iced::Border { radius: cosmic.corner_radii.radius_s.into(), ..Default::default() },
+        ..Default::default()
+    }
 }
 
 /// Miniature non-interactive tile inside a style picker thumbnail.
 pub fn mini_tile(lit: bool) -> theme::Container<'static> {
-    theme::Container::custom(move |theme| {
-        let cosmic = theme.cosmic();
-        let background: Color = if lit { cosmic.accent_button.base.into() } else { cosmic.button.base.into() };
-        let on = if lit { readable(background) } else { cosmic.button.on.into() };
-        cosmic::iced::widget::container::Style {
-            background: Some(Background::Color(background)),
-            text_color: Some(on),
-            icon_color: Some(on),
-            border: cosmic::iced::Border { radius: cosmic.corner_radii.radius_s.into(), ..Default::default() },
-            ..Default::default()
-        }
-    })
+    if lit {
+        theme::Container::custom(|theme| mini_tile_style(theme, true))
+    } else {
+        theme::Container::custom(|theme| mini_tile_style(theme, false))
+    }
+}
+
+fn on_tile_style(t: &cosmic::Theme, on: bool, s: State) -> button::Style {
+    let mut style = surface(t, on, s, true);
+    let text = style.text_color.unwrap_or(Color::WHITE);
+    style.background = match s {
+        State::Active | State::Disabled => None,
+        _ => Some(Background::Color(text.scale_alpha(0.15))),
+    };
+    style
 }
 
 /// An icon button inside a tile: no surface of its own, the tile's text color.
 pub fn on_tile(on: bool) -> theme::Button {
-    custom(move |t, s| {
-        let mut style = surface(t, on, s, true);
-        let text = style.text_color.unwrap_or(Color::WHITE);
-        style.background = match s {
-            State::Active | State::Disabled => None,
-            _ => Some(Background::Color(text.scale_alpha(0.15))),
-        };
-        style
-    })
+    if on {
+        custom(|t, s| on_tile_style(t, true, s))
+    } else {
+        custom(|t, s| on_tile_style(t, false, s))
+    }
 }
 
 fn hex(hex: u32) -> Color {

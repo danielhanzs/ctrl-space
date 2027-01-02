@@ -180,7 +180,7 @@ pub fn serve(conn: zbus::Connection) -> impl Stream<Item = Event> {
     tokio::spawn(async move {
         let service_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
         let item = StatusNotifierItem { tx: tx.clone() };
-        let menu = DbusMenu { tx };
+        let menu = DbusMenu { tx: tx.clone() };
         if let Err(err) = conn.object_server().at(ITEM_PATH, item).await {
             tracing::warn!("tray: cannot export StatusNotifierItem: {err}");
             return;
@@ -209,12 +209,22 @@ pub fn serve(conn: zbus::Connection) -> impl Stream<Item = Event> {
         let Ok(mut stream) = MessageStream::for_match_rule(rule, &conn, std::num::NonZero::new(4)).await else {
             return;
         };
-        while let Some(Ok(msg)) = stream.next().await {
-            if let Ok((_name, _old, new_owner)) = msg.body().deserialize::<(String, String, String)>()
-                && !new_owner.is_empty()
-                && let Err(err) = register(&conn, &service_name).await
-            {
-                tracing::warn!("tray: re-register failed: {err}");
+        loop {
+            tokio::select! {
+                _ = async {
+                    while !tx.is_closed() {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                } => return,
+                msg = stream.next() => {
+                    let Some(Ok(msg)) = msg else { break };
+                    if let Ok((_name, _old, new_owner)) = msg.body().deserialize::<(String, String, String)>()
+                        && !new_owner.is_empty()
+                        && let Err(err) = register(&conn, &service_name).await
+                    {
+                        tracing::warn!("tray: re-register failed: {err}");
+                    }
+                }
             }
         }
     });

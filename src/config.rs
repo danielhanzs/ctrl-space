@@ -192,6 +192,7 @@ impl Scene {
             || self.volume.is_some()
             || self.mic_muted.is_some()
             || self.brightness.is_some()
+            || self.ddc_brightness.is_some()
             || self.power.is_some()
             || self.game_mode.is_some()
             || self.keep_awake.is_some()
@@ -202,6 +203,7 @@ impl Scene {
             && near(self.volume, now.volume)
             && same(&self.mic_muted, &now.mic_muted)
             && near(self.brightness, now.brightness)
+            && near(self.ddc_brightness, now.ddc_brightness)
             && same(&self.power, &now.power)
             && same(&self.game_mode, &now.game_mode)
             && same(&self.keep_awake, &now.keep_awake)
@@ -800,6 +802,11 @@ pub struct Prefs {
     pub recent_files: crate::recent_files::RecentFilesPrefs,
     /// Whether the Recent Files card is unfolded in the popup/widgets.
     pub recent_files_open: bool,
+    /// Visibility toggles for optional elements in the Status header card.
+    pub status_user: bool,
+    pub status_battery: bool,
+    pub status_system_settings: bool,
+    pub status_power: bool,
 }
 
 /// A saved desktop widget layout profile.
@@ -989,6 +996,10 @@ impl Default for Prefs {
             popup_layouts: Vec::new(),
             recent_files: crate::recent_files::RecentFilesPrefs::default(),
             recent_files_open: true,
+            status_user: true,
+            status_battery: true,
+            status_system_settings: true,
+            status_power: true,
             popup_corner: crate::platform::placement::Corner::default(),
         }
     }
@@ -1136,7 +1147,14 @@ impl Prefs {
     /// The panel's icons in order: the one set, each once, with any it lacks
     /// (new since it was saved) where the default has it, after its neighbour.
     pub fn panel_order(&self) -> Vec<PanelItem> {
-        let default = PanelItem::default_order(self.steady_tiles());
+        self.panel_order_with_steady(self.steady_tiles())
+    }
+
+    pub fn panel_order_with_steady(&self, steady_tiles: bool) -> Vec<PanelItem> {
+        let default = PanelItem::default_order(steady_tiles);
+        if self.panel_order.is_empty() {
+            return default;
+        }
         let mut order: Vec<PanelItem> = Vec::with_capacity(default.len());
         for item in &self.panel_order {
             if !order.contains(item) {
@@ -1309,9 +1327,11 @@ impl Prefs {
         self.desktop_popup_also.retain(|card| pinned.contains(card));
         self.desktop_panel_hidden.retain(|card| pinned.contains(card));
         if self.desktop_hide_panel_info {
-            let new = |card: &Section| card.has_panel_info() && !self.is_pinned(*card) && !self.desktop_panel_hidden.contains(card);
-            let hide: Vec<Section> = pinned.iter().copied().filter(new).collect();
-            self.desktop_panel_hidden.extend(hide);
+            for card in &pinned {
+                if card.has_panel_info() && !self.is_pinned(*card) && !self.desktop_panel_hidden.contains(card) {
+                    self.desktop_panel_hidden.push(*card);
+                }
+            }
         }
         self.desktop_stacks = stacks;
         true
@@ -1341,6 +1361,9 @@ impl Prefs {
     }
 
     pub fn hidden_in_popup(&self, section: Section) -> bool {
+        if crate::host::in_flatpak() {
+            return false;
+        }
         self.is_pinned(section) && !self.desktop_popup_also.contains(&section)
     }
 
@@ -1457,9 +1480,10 @@ impl Prefs {
         }
     }
 
-    pub fn unpin_card_on(&mut self, section: Section, output: Option<&str>) {
+    pub fn unpin_card_on(&mut self, section: Section, output: Option<&str>, primary: Option<&str>) {
+        let target = output.or(primary);
         for s in &mut self.desktop_stacks {
-            if s.output.as_deref() == output {
+            if s.output.as_deref().or(primary) == target {
                 s.cards.retain(|c| *c != section);
             }
         }
@@ -1497,6 +1521,7 @@ impl Prefs {
         self.move_card_from(None, section, target_stack, index, drop_pos, screen, insets);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn move_card_from(
         &mut self,
         source_stack: Option<u32>,
@@ -1614,40 +1639,174 @@ impl Prefs {
         if previewing() {
             return;
         }
-        let Some(c) = config() else { return };
         // Without the commands: COSMIC's config folder is shared with other
         // Flatpaks (see `custom`), so none is read from there either.
         let mut shared = self.clone();
         shared.take_commands();
-        if let Err(err) = c.set("prefs", &shared) {
-            tracing::warn!("cannot save settings: {err}");
+        let seq = PREFS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        {
+            let (lock, cvar) = &*PENDING_PREFS;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = None;
+            cvar.notify_all();
         }
+        write_prefs_serialized(seq, &shared);
     }
 
-    /// Saves `Prefs` on a background thread with latest-wins ordering so card
-    /// fold/open animations and UI interactions never block on disk I/O.
+    /// Saves `Prefs` on a single coalescing background writer thread so card
+    /// fold/open animations and UI interactions never block on disk I/O or
+    /// spawn a thread per write.
     pub fn save_later(&self) {
         if previewing() {
             return;
         }
-        use std::sync::{LazyLock, Mutex, atomic::{AtomicU64, Ordering}};
-        static SERIAL: AtomicU64 = AtomicU64::new(0);
-        static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-        let seq = SERIAL.fetch_add(1, Ordering::Relaxed) + 1;
+        static STARTED: std::sync::Once = std::sync::Once::new();
         let mut shared = self.clone();
         shared.take_commands();
-        std::thread::spawn(move || {
-            let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if SERIAL.load(Ordering::Relaxed) > seq {
-                return;
-            }
-            if let Some(c) = config()
-                && let Err(err) = c.set("prefs", &shared)
-            {
-                tracing::warn!("cannot save settings: {err}");
-            }
+        STARTED.call_once(|| {
+            std::thread::Builder::new()
+                .name("prefs-writer".into())
+                .spawn(|| {
+                    let (lock, cvar) = &*PENDING_PREFS;
+                    loop {
+                        let taken = {
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while guard.is_none() {
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                            }
+                            // True 60 ms coalescing window for rapid drags/clicks.
+                            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(60);
+                            while !FLUSH_NOW.load(std::sync::atomic::Ordering::Acquire) {
+                                let Some(wait) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                                    break;
+                                };
+                                let (g, timeout) = cvar.wait_timeout(guard, wait).unwrap_or_else(|e| e.into_inner());
+                                guard = g;
+                                if timeout.timed_out() {
+                                    break;
+                                }
+                            }
+                            if let Some(item) = guard.take() {
+                                PREFS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                                Some(item)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((seq, shared)) = taken {
+                            write_prefs_serialized(seq, &shared);
+                            PREFS_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                            cvar.notify_all();
+                        }
+                    }
+                })
+                .ok();
         });
+        let seq = PREFS_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+        let (lock, cvar) = &*PENDING_PREFS;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, shared));
+        cvar.notify_one();
     }
+}
+
+static FLUSH_NOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREFS_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREFS_WRITTEN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PREFS_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+type PendingPrefs = Option<(u64, Prefs)>;
+static PENDING_PREFS: std::sync::LazyLock<(std::sync::Mutex<PendingPrefs>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(|| (std::sync::Mutex::new(None), std::sync::Condvar::new()));
+static PREFS_WRITE_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+type PendingPrivateWrites = std::collections::HashMap<std::path::PathBuf, (u64, Vec<u8>)>;
+static PRIVATE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PRIVATE_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static PRIVATE_WRITTEN_SEQ: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, u64>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static PENDING_PRIVATE: std::sync::LazyLock<(std::sync::Mutex<PendingPrivateWrites>, std::sync::Condvar)> =
+    std::sync::LazyLock::new(|| (std::sync::Mutex::new(std::collections::HashMap::new()), std::sync::Condvar::new()));
+static PRIVATE_WRITE_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+fn write_prefs_serialized(seq: u64, shared: &Prefs) {
+    let _write_guard = PREFS_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if PREFS_WRITTEN_SEQ.load(std::sync::atomic::Ordering::Acquire) >= seq {
+        return;
+    }
+    if let Some(c) = config() {
+        mark_self_prefs_write();
+        if let Err(err) = c.set("prefs", shared) {
+            tracing::warn!("cannot save settings: {err}");
+        } else {
+            mark_self_prefs_write();
+            PREFS_WRITTEN_SEQ.store(seq, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+fn write_private_batch_serialized(batch: Vec<(std::path::PathBuf, (u64, Vec<u8>))>) {
+    if batch.is_empty() {
+        return;
+    }
+    let _write_guard = PRIVATE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for (path, (seq, bytes)) in batch {
+        let already = PRIVATE_WRITTEN_SEQ
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&path)
+            .copied()
+            .unwrap_or(0);
+        if already >= seq {
+            continue;
+        }
+        if let Err(err) = write_atomic(&path, &bytes, true) {
+            tracing::warn!("cannot save {}: {err}", path.display());
+        } else {
+            PRIVATE_WRITTEN_SEQ
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(path, seq);
+        }
+    }
+}
+
+/// Synchronously flushes any coalesced `Prefs::save_later()` and
+/// `write_private_later()` writes before exiting.
+pub fn flush_pending_writes() {
+    FLUSH_NOW.store(true, std::sync::atomic::Ordering::Release);
+    let pending_prefs = {
+        let (lock, cvar) = &*PENDING_PREFS;
+        let taken = lock.lock().unwrap_or_else(|e| e.into_inner()).take();
+        cvar.notify_all();
+        taken
+    };
+    if let Some((seq, shared)) = pending_prefs {
+        write_prefs_serialized(seq, &shared);
+    }
+    let batch: Vec<(std::path::PathBuf, (u64, Vec<u8>))> = {
+        let (lock, cvar) = &*PENDING_PRIVATE;
+        let drained = lock.lock().unwrap_or_else(|e| e.into_inner()).drain().collect();
+        cvar.notify_all();
+        drained
+    };
+    write_private_batch_serialized(batch);
+    // Wait until background writers finish any in-flight work.
+    {
+        let (lock, cvar) = &*PENDING_PREFS;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while PREFS_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    {
+        let (lock, cvar) = &*PENDING_PRIVATE;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while PRIVATE_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    FLUSH_NOW.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// The commands the settings hold themselves (a scene's, the backups
@@ -1700,10 +1859,10 @@ pub fn load_commands(prefs: &mut Prefs) {
 /// settings themselves are saved, as the tiles are (`Settings::change_custom`).
 pub fn save_commands(prefs: &Prefs) {
     let own = prefs.clone().take_commands();
-    if let Some(path) = private("commands.json") {
-        if let Err(err) = write_private(&path, &serde_json::to_vec_pretty(&own).unwrap_or_default()) {
-            tracing::warn!("cannot save your commands: {err}");
-        }
+    if let Some(path) = private("commands.json")
+        && let Err(err) = write_private(&path, &serde_json::to_vec_pretty(&own).unwrap_or_default())
+    {
+        tracing::warn!("cannot save your commands: {err}");
     }
 }
 
@@ -1762,8 +1921,18 @@ fn config_home() -> Option<std::path::PathBuf> {
         return Some(std::env::temp_dir().join(format!("ctrl-space-test-{}", std::process::id())));
     }
     std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".config")))
+}
+
+/// Returns `(shared_cosmic_config_dir, private_data_dir)` for display in Settings → About.
+pub fn config_paths() -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    let shared = crate::host::config_dir()
+        .or_else(config_home)
+        .map(|d| d.join("cosmic").join(crate::APP_ID));
+    let private = config_home().map(|d| d.join(crate::APP_ID));
+    (shared, private)
 }
 
 /// The SSH places used lately, saved privately.
@@ -1791,10 +1960,10 @@ pub fn load_text(name: &str) -> String {
 }
 
 pub fn save_text(name: &str, text: &str) {
-    if let Some(path) = private(name) {
-        if let Err(err) = write_private(&path, text.trim().as_bytes()) {
-            tracing::warn!("cannot save {name}: {err}");
-        }
+    if let Some(path) = private(name)
+        && let Err(err) = write_private(&path, text.trim().as_bytes())
+    {
+        tracing::warn!("cannot save {name}: {err}");
     }
 }
 
@@ -1844,10 +2013,10 @@ pub fn save_note(text: &str, at: std::time::Instant) {
         return;
     }
     *written = Some(at);
-    if let Some(path) = private("note.txt") {
-        if let Err(err) = write_private(&path, text.as_bytes()) {
-            tracing::warn!("cannot save the note: {err}");
-        }
+    if let Some(path) = private("note.txt")
+        && let Err(err) = write_private(&path, text.as_bytes())
+    {
+        tracing::warn!("cannot save the note: {err}");
     }
 }
 
@@ -1866,31 +2035,33 @@ pub(crate) fn write_private_later(path: std::path::PathBuf, bytes: Vec<u8>) {
     if previewing() {
         return;
     }
-    use std::{
-        collections::HashMap,
-        path::PathBuf,
-        sync::{Arc, LazyLock, Mutex},
-    };
-    type WriteLockMap = HashMap<PathBuf, (u64, Arc<Mutex<()>>)>;
-    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    static LOCKS: LazyLock<Mutex<WriteLockMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-    let seq = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let file_lock = {
-        let mut map = LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.entry(path.clone()).or_insert_with(|| (0, std::sync::Arc::new(Mutex::new(()))));
-        entry.0 = seq;
-        entry.1.clone()
-    };
-    std::thread::spawn(move || {
-        let _guard = file_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = LOCKS.lock().unwrap_or_else(|e| e.into_inner()).get(&path).map(|(s, _)| *s).unwrap_or(seq);
-        if current > seq {
-            return;
-        }
-        if let Err(err) = write_atomic(&path, &bytes, true) {
-            tracing::warn!("cannot save {}: {err}", path.display());
-        }
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        std::thread::Builder::new()
+            .name("private-writer".into())
+            .spawn(|| {
+                let (lock, cvar) = &*PENDING_PRIVATE;
+                loop {
+                    let batch: Vec<(std::path::PathBuf, (u64, Vec<u8>))> = {
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        let drained: Vec<_> = guard.drain().collect();
+                        PRIVATE_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        drained
+                    };
+                    write_private_batch_serialized(batch);
+                    PRIVATE_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    cvar.notify_all();
+                }
+            })
+            .ok();
     });
+    let seq = PRIVATE_SEQ.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    let (lock, cvar) = &*PENDING_PRIVATE;
+    lock.lock().unwrap_or_else(|e| e.into_inner()).insert(path, (seq, bytes));
+    cvar.notify_one();
 }
 
 /// Atomically writes `bytes` to `path` via a random-named temp file opened with
@@ -1900,11 +2071,13 @@ pub(crate) fn write_private_later(path: std::path::PathBuf, bytes: Vec<u8>) {
 pub(crate) fn write_atomic(path: &std::path::Path, bytes: &[u8], private: bool) -> std::io::Result<()> {
     use std::{
         io::Write,
-        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     };
     let dir = path.parent().ok_or(std::io::ErrorKind::NotFound)?;
     if private {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        // Tighten permissions if the directory already existed with a looser mode.
+        _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     } else {
         std::fs::create_dir_all(dir)?;
     }
@@ -1971,6 +2144,36 @@ pub(crate) fn read_regular_bounded(path: &std::path::Path, max_bytes: u64) -> st
 
 pub(crate) fn read_regular_string(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
     let bytes = read_regular_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Reads a file up to `max_bytes`, following symlinks safely (for exported
+/// Flatpak `.desktop` files and symlinked `~/.face` avatars) while still
+/// rejecting FIFOs/devices via `O_NONBLOCK` and `metadata().is_file()`.
+pub(crate) fn read_file_bounded(path: &std::path::Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a regular file"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let fmeta = file.metadata()?;
+    if !fmeta.is_file() || fmeta.len() > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file too large or not regular"));
+    }
+    let mut buf = Vec::with_capacity(fmeta.len().min(max_bytes) as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "file exceeds size limit"));
+    }
+    Ok(buf)
+}
+
+pub(crate) fn read_file_string(path: &std::path::Path, max_bytes: u64) -> std::io::Result<String> {
+    let bytes = read_file_bounded(path, max_bytes)?;
     String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
@@ -2078,13 +2281,20 @@ pub fn without_commands(mut prefs: Prefs, now: &Prefs) -> Prefs {
     prefs.tiles.extend(now.tiles.iter().copied().filter(custom));
     prefs.small.retain(|t| !custom(t));
     prefs.small.extend(now.small.iter().copied().filter(custom));
+    prefs.panel_tiles.retain(|(t, _)| !custom(t));
+    prefs.panel_tiles.extend(now.panel_tiles.iter().copied().filter(|(t, _)| custom(t)));
     prefs.sections.retain(|s| !script(s));
     prefs.sections.extend(now.sections.iter().copied().filter(script));
+    prefs.pinned.retain(|s| !script(s));
+    prefs.pinned.extend(now.pinned.iter().copied().filter(script));
     prefs.placement.retain(|(s, _)| !script(s));
     prefs.placement.extend(now.placement.iter().copied().filter(|(s, _)| script(s)));
     // Nor are the user's script cards the file's to put on the desktop or inside saved layouts, where they'd run.
     for stack in prefs.desktop_stacks.iter_mut().chain(prefs.widget_profiles.iter_mut().flat_map(|profile| &mut profile.stacks)) {
         stack.cards.retain(|card| !script(card));
+    }
+    for profile in &mut prefs.widget_profiles {
+        profile.stacks.retain(|stack| !stack.cards.is_empty());
     }
     crate::profiles::scrub_scripts(&mut prefs.popup_layouts);
     prefs.desktop_stacks.retain(|stack| !stack.cards.is_empty());
@@ -2164,13 +2374,34 @@ pub fn changes() -> cosmic::iced::Subscription<()> {
     cosmic::iced::Subscription::run(|| watch(&[DND.0, DARK.0, AMPLIFY_SINK.0, "com.system76.CosmicComp", CLOCK]))
 }
 
+static SELF_PREFS_WRITE: std::sync::LazyLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+fn mark_self_prefs_write() {
+    *SELF_PREFS_WRITE.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+}
+
+fn is_recent_self_prefs_write() -> bool {
+    SELF_PREFS_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(180))
+}
+
 /// Fires when Ctrl Space's settings are saved: by the settings window, or the applet.
 pub fn prefs_changes() -> cosmic::iced::Subscription<()> {
-    cosmic::iced::Subscription::run(|| watch(&[crate::APP_ID]))
+    cosmic::iced::Subscription::run(|| watch_filtered(&[crate::APP_ID], is_recent_self_prefs_write))
 }
 
 fn watch(names: &'static [&'static str]) -> impl futures::Stream<Item = ()> {
-    cosmic::iced::stream::channel(4, async |out| {
+    watch_filtered(names, || false)
+}
+
+fn watch_filtered(
+    names: &'static [&'static str],
+    suppress: fn() -> bool,
+) -> impl futures::Stream<Item = ()> {
+    cosmic::iced::stream::channel(4, async move |out| {
         let watchers: Vec<_> = names
             .iter()
             .copied()
@@ -2179,6 +2410,9 @@ fn watch(names: &'static [&'static str]) -> impl futures::Stream<Item = ()> {
                 Config::new(name, 1)
                     .ok()?
                     .watch(move |_, _| {
+                        if suppress() {
+                            return;
+                        }
                         if let Ok(mut out) = out.lock() {
                             _ = out.try_send(());
                         }
@@ -2688,7 +2922,77 @@ mod tests {
         let link = dir.join("link.json");
         symlink(&file, &link).unwrap();
         assert!(read_regular_string(&link, 64).is_err());
+        assert_eq!(read_file_string(&link, 64).unwrap(), "hello");
+        assert!(read_file_string(&link, 3).is_err());
 
         _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unpin_card_on_resolves_default_output_to_primary() {
+        let mut prefs = Prefs {
+            desktop_stacks: vec![DesktopStack {
+                id: 1,
+                cards: vec![Section::Weather, Section::Calendar],
+                x: 0,
+                y: 0,
+                width: 340,
+                layer: Some(WidgetLayer::Bottom),
+                click_through: false,
+                output: None,
+            }],
+            ..Prefs::default()
+        };
+        prefs.unpin_card_on(Section::Weather, Some("DP-1"), Some("DP-1"));
+        assert_eq!(prefs.desktop_stacks[0].cards, [Section::Calendar]);
+        prefs.unpin_card_on(Section::Calendar, None, Some("DP-1"));
+        assert!(prefs.desktop_stacks.is_empty());
+    }
+
+    #[test]
+    fn without_commands_scrubs_panel_tiles_pinned_and_empty_widget_profiles() {
+        let now = Prefs {
+            panel_tiles: vec![(Tile::Custom(7), PanelShow::Always)],
+            pinned: vec![Section::Script(9)],
+            ..Prefs::default()
+        };
+
+        let imported = Prefs {
+            panel_tiles: vec![(Tile::Custom(99), PanelShow::Always), (Tile::Dnd, PanelShow::Active)],
+            pinned: vec![Section::Script(42), Section::Weather],
+            widget_profiles: vec![WidgetProfile {
+                name: "Work".into(),
+                stacks: vec![DesktopStack {
+                    id: 1,
+                    cards: vec![Section::Script(42)],
+                    x: 0,
+                    y: 0,
+                    width: 340,
+                    layer: Some(WidgetLayer::Bottom),
+                    click_through: false,
+                    output: None,
+                }],
+            }],
+            ..Prefs::default()
+        };
+
+        let cleaned = without_commands(imported, &now);
+        assert_eq!(cleaned.panel_tiles, [(Tile::Dnd, PanelShow::Active), (Tile::Custom(7), PanelShow::Always)]);
+        assert_eq!(cleaned.pinned, [Section::Weather, Section::Script(9)]);
+        assert!(cleaned.widget_profiles[0].stacks.is_empty());
+    }
+
+    #[test]
+    fn status_defaults_true_for_old_prefs() {
+        let defaults = Prefs::default();
+        assert!(defaults.status_user);
+        assert!(defaults.status_battery);
+        assert!(defaults.status_system_settings);
+        assert!(defaults.status_power);
+        let parsed: Prefs = serde_json::from_str("{}").expect("empty object uses Prefs::default()");
+        assert!(parsed.status_user);
+        assert!(parsed.status_battery);
+        assert!(parsed.status_system_settings);
+        assert!(parsed.status_power);
     }
 }

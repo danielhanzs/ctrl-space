@@ -171,7 +171,7 @@ impl Provider {
 
     /// What the panel shows: the session window, or else the first.
     pub fn headline(&self) -> Option<&Limit> {
-        self.limits.iter().find(|l| l.window == Window::Session).or(self.limits.first())
+        self.limits.iter().find(|l| l.window == Window::Session).or_else(|| self.limits.first())
     }
 
     /// The panel's two bars: the session and the week, or else the first two.
@@ -275,9 +275,7 @@ pub fn load_history() -> History {
 
 pub fn save_history(history: &History) {
     if let Some(path) = crate::config::private("usage-history.json") {
-        if let Err(err) = crate::config::write_private(&path, &serde_json::to_vec(history).unwrap_or_default()) {
-            tracing::warn!("cannot save the usage history: {err}");
-        }
+        crate::config::write_private_later(path, serde_json::to_vec(history).unwrap_or_default());
     }
 }
 
@@ -305,7 +303,12 @@ async fn probe_antigravity() -> AntigravityStatus {
     {
         return AntigravityStatus::Active(p);
     }
-    if home(r#"test -d "$HOME/.gemini/antigravity" && echo YES"#, "").await.is_some() {
+    let exists = if !crate::host::in_flatpak() {
+        std::env::var_os("HOME").is_some_and(|h| std::path::Path::new(&h).join(".gemini/antigravity").is_dir())
+    } else {
+        home(r#"test -d "$HOME/.gemini/antigravity" && echo YES"#, "").await.is_some()
+    };
+    if exists {
         AntigravityStatus::Idle
     } else {
         AntigravityStatus::NotFound
@@ -317,6 +320,24 @@ async fn probe_claude() -> ClaudeStatus {
         && !p.limits.is_empty()
     {
         return ClaudeStatus::Active(p);
+    }
+    if !crate::host::in_flatpak() {
+        return tokio::task::spawn_blocking(|| {
+            let Some(home) = std::env::var_os("HOME") else {
+                return ClaudeStatus::NotFound;
+            };
+            let dir = std::path::Path::new(&home).join(".claude");
+            let file = dir.join("settings.json");
+            if let Ok(raw) = std::fs::read_to_string(&file) {
+                claude_settings_state(&raw)
+            } else if dir.is_dir() {
+                ClaudeStatus::NeedsSetup { has_existing_status_line: false }
+            } else {
+                ClaudeStatus::NotFound
+            }
+        })
+        .await
+        .unwrap_or(ClaudeStatus::NotFound);
     }
     let script = r#"if [ -f "$HOME/.claude/settings.json" ]; then printf 'FILE\n'; cat "$HOME/.claude/settings.json"; elif [ -d "$HOME/.claude" ]; then printf 'DIR\n'; fi"#;
     match home(script, "").await {
@@ -343,7 +364,12 @@ async fn probe_codex() -> CodexStatus {
     {
         return CodexStatus::Active(p);
     }
-    if home(r#"test -d "$HOME/.codex" && echo YES"#, "").await.is_some() {
+    let exists = if !crate::host::in_flatpak() {
+        std::env::var_os("HOME").is_some_and(|h| std::path::Path::new(&h).join(".codex").is_dir())
+    } else {
+        home(r#"test -d "$HOME/.codex" && echo YES"#, "").await.is_some()
+    };
+    if exists {
         CodexStatus::Waiting
     } else {
         CodexStatus::NotFound
@@ -439,7 +465,7 @@ async fn write_claude_settings(content: &str) -> Result<(), String> {
 /// A window as last told; one whose reset has passed since starts over.
 fn limit(window: Window, percent: f64, resets: Option<Timestamp>) -> Limit {
     let over = resets.is_some_and(|r| r <= Timestamp::now());
-    let percent = if over { 0.0 } else { percent.clamp(0.0, 100.0) as f32 };
+    let percent = if over || !percent.is_finite() { 0.0 } else { percent.clamp(0.0, 100.0) as f32 };
     Limit { window, percent, resets: resets.filter(|_| !over), severe: percent >= 90.0 }
 }
 
@@ -453,11 +479,35 @@ fn title(word: &str) -> String {
 /// The copy a status line set up while the app was called Orbit still makes.
 const LEGACY_STATUS: &str = "orbit-status.json";
 
+fn read_bounded_utf8(path: &std::path::Path, limit: u64) -> Option<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take(limit).read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    (!text.trim().is_empty()).then(|| text.into_owned())
+}
+
 async fn claude() -> Option<Provider> {
-    let read = r#"test -f "$HOME/$1" && head -c 65536 "$HOME/$1""#;
-    let status = match home(read, ".claude/ctrl-space-status.json").await {
-        Some(status) => status,
-        None => home(read, &format!(".claude/{LEGACY_STATUS}")).await?,
+    let status = if !crate::host::in_flatpak() {
+        tokio::task::spawn_blocking(|| {
+            let home = std::env::var_os("HOME")?;
+            let dir = std::path::Path::new(&home).join(".claude");
+            read_bounded_utf8(&dir.join("ctrl-space-status.json"), 65536)
+                .or_else(|| read_bounded_utf8(&dir.join(LEGACY_STATUS), 65536))
+        })
+        .await
+        .ok()
+        .flatten()?
+    } else {
+        let read = r#"test -f "$HOME/$1" && head -c 65536 "$HOME/$1""#;
+        match home(read, ".claude/ctrl-space-status.json").await {
+            Some(status) => status,
+            None => home(read, &format!(".claude/{LEGACY_STATUS}")).await?,
+        }
     };
     let status: Value = serde_json::from_str(&status).ok()?;
     Some(Provider { name: "Claude", limits: claude_limits(&status["rate_limits"]) })
@@ -500,8 +550,128 @@ const CODEX_SCRIPT: &str = r#"ls -t "$HOME"/.codex/sessions/*/*/*/rollout-*.json
         if [ -n "$line" ]; then printf '%s' "$line" | head -c 65536; break; fi
     done"#;
 
+/// Reads a JSONL rollout file backwards in 64 KiB chunks to find the last
+/// line containing a real `payload.rate_limits` object without spawning
+/// `tac`/`grep` or reading entire multi-MB files into memory.
+fn find_last_codex_rate_limits(path: &std::path::Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const NEEDLE: &str = "\"rate_limits\":{";
+    const CHUNK: u64 = 64 * 1024;
+    const MAX_LINE: usize = 512 * 1024;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut pos = file.metadata().ok()?.len();
+    let mut carry: Vec<u8> = Vec::new();
+    let mut skip_oversized = false;
+    while pos > 0 {
+        let start = pos.saturating_sub(CHUNK);
+        let len = (pos - start) as usize;
+        file.seek(SeekFrom::Start(start)).ok()?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf).ok()?;
+        if skip_oversized {
+            if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
+                buf.truncate(last_nl);
+                skip_oversized = false;
+            } else {
+                pos = start;
+                continue;
+            }
+        }
+        if !carry.is_empty() {
+            buf.extend_from_slice(&carry);
+            carry.clear();
+        }
+        let mut end = buf.len();
+        let split_at = if start > 0 {
+            if let Some(first_nl) = buf.iter().position(|&b| b == b'\n') {
+                carry.extend_from_slice(&buf[..first_nl]);
+                first_nl + 1
+            } else {
+                if buf.len() <= MAX_LINE {
+                    carry = buf;
+                } else {
+                    skip_oversized = true;
+                }
+                pos = start;
+                continue;
+            }
+        } else {
+            0
+        };
+        while end > split_at {
+            let line_start = buf[split_at..end]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(split_at, |i| split_at + i + 1);
+            let slice = &buf[line_start..end];
+            if slice.len() <= MAX_LINE
+                && let Ok(line) = std::str::from_utf8(slice)
+                && line.contains(NEEDLE)
+                && serde_json::from_str::<Value>(line).is_ok_and(|v| v["payload"]["rate_limits"].is_object())
+            {
+                return Some(line.to_string());
+            }
+            end = line_start.saturating_sub(1);
+        }
+        pos = start;
+    }
+    None
+}
+
+fn codex_native() -> Option<String> {
+    fn sorted_dirs_desc(dir: &std::path::Path) -> Vec<(std::ffi::OsString, std::path::PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut out: Vec<_> = entries
+            .flatten()
+            .filter_map(|e| {
+                let path = e.path();
+                path.is_dir().then_some((e.file_name(), path))
+            })
+            .collect();
+        out.sort_by(|a, b| b.0.cmp(&a.0));
+        out
+    }
+    let home = std::env::var_os("HOME")?;
+    let root = std::path::Path::new(&home).join(".codex/sessions");
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = Vec::new();
+    'walk: for (_, year_path) in sorted_dirs_desc(&root) {
+        for (_, month_path) in sorted_dirs_desc(&year_path) {
+            for (_, day_path) in sorted_dirs_desc(&month_path) {
+                let Ok(entries) = std::fs::read_dir(&day_path) else { continue };
+                let mut day_files = Vec::new();
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(s) = name.to_str() else { continue };
+                    if !s.starts_with("rollout-") || !s.ends_with(".jsonl") {
+                        continue;
+                    }
+                    let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) else { continue };
+                    day_files.push((mtime, entry.path()));
+                }
+                day_files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+                files.extend(day_files);
+                if files.len() >= 40 {
+                    break 'walk;
+                }
+            }
+        }
+    }
+    files.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    for (_, path) in files.into_iter().take(40) {
+        if let Some(line) = find_last_codex_rate_limits(&path) {
+            return Some(line);
+        }
+    }
+    None
+}
+
 async fn codex() -> Option<Provider> {
-    let line: Value = serde_json::from_str(&home(CODEX_SCRIPT, "").await?).ok()?;
+    let raw = if !crate::host::in_flatpak() {
+        tokio::task::spawn_blocking(codex_native).await.ok().flatten()?
+    } else {
+        home(CODEX_SCRIPT, "").await?
+    };
+    let line: Value = serde_json::from_str(&raw).ok()?;
     Some(Provider { name: "Codex", limits: codex_limits(&line) })
 }
 
@@ -543,7 +713,7 @@ async fn antigravity() -> Option<Provider> {
         grep -qa language_server "/proc/$pid/cmdline" 2>/dev/null || continue
         # Straight to this computer, whatever proxy the session has (the key
         # would go to it in the clear); the next one if this doesn't answer.
-        out=$(printf 'header = "X-Codeium-Csrf-Token: %s"\n' "$key" | curl -q -sf --noproxy '*' --connect-timeout 1 -m 1.5 --config - -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' -d '{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}' "http://127.0.0.1:$port/exa.language_server_pb.LanguageServerService/GetUserStatus") || continue
+        out=$(printf 'header = "X-Codeium-Csrf-Token: %s"\n' "$key" | curl -q -sf --max-filesize 1048576 --noproxy '*' --connect-timeout 1 -m 1.5 --config - -H 'Content-Type: application/json' -H 'Connect-Protocol-Version: 1' -d '{"metadata":{"ideName":"antigravity","extensionName":"antigravity","locale":"en"}}' "http://127.0.0.1:$port/exa.language_server_pb.LanguageServerService/GetUserStatus") || continue
         [ -n "$out" ] || continue
         printf '%s' "$out" | head -c 1048576
         break

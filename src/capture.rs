@@ -28,6 +28,14 @@ exec "$@" -w portal -f 60 -a default_output -v no -o "$file""#;
 /// dropped). Its path once saved; what went wrong if it ended by itself
 /// (the portal's dialog cancelled, an error).
 pub async fn record(name: String, stop: tokio::sync::oneshot::Receiver<()>) -> Result<String, String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("invalid recording filename".into());
+    }
     let mut command = crate::host::command("sh");
     command
         .args(["-c", RECORD, "sh", &name])
@@ -59,9 +67,16 @@ pub async fn record(name: String, stop: tokio::sync::oneshot::Receiver<()>) -> R
         // SAFETY: a plain kill(2) of the group we made.
         unsafe { libc::kill(-(pid as i32), libc::SIGINT) };
     }
-    match output.await {
-        Ok(out) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or(&name).to_string()),
-        out => Err(failure(out)),
+    match tokio::time::timeout(std::time::Duration::from_secs(5), output).await {
+        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).lines().next().unwrap_or(&name).to_string()),
+        Ok(out) => Err(failure(out)),
+        Err(_) => {
+            if let Some(pid) = pid {
+                // SAFETY: force-stop the hung recorder group we created.
+                unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+            }
+            Err("recording did not stop in time".into())
+        }
     }
 }
 
@@ -70,7 +85,7 @@ fn failure(out: std::io::Result<std::process::Output>) -> String {
     match out {
         Ok(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
-            err.lines().rev().find(|l| !l.trim().is_empty()).map_or(out.status.to_string(), |l| l.trim().to_string())
+            err.lines().rev().find(|l| !l.trim().is_empty()).map_or_else(|| out.status.to_string(), |l| l.trim().to_string())
         }
         Err(err) => err.to_string(),
     }
@@ -149,9 +164,13 @@ pub async fn ocr_screen() -> Result<Option<String>, String> {
         args.extend(["-l", languages]);
     }
     let text = crate::host::output("tesseract", &args, 30).await;
-    // The picture was taken for its text only: remove only if it is a regular
+    // The picture was taken for its text only: remove only if it is a recent regular
     // non-symlink PNG/image in a temp/cache/pictures/screenshots folder.
-    if is_safe_screenshot_cleanup(&path) {
+    let cleanup_path = path.clone();
+    let should_remove = tokio::task::spawn_blocking(move || is_safe_screenshot_cleanup(&cleanup_path))
+        .await
+        .unwrap_or(false);
+    if should_remove {
         _ = tokio::fs::remove_file(&path).await;
     }
     Ok(Some(text?.trim().to_string()))
@@ -165,20 +184,33 @@ fn is_safe_screenshot_cleanup(path: &std::path::Path) -> bool {
     if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp" | "bmp")) {
         return false;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
-        }
-    } else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    if meta
+        .modified()
+        .ok()
+        .and_then(|m| m.elapsed().ok())
+        .is_some_and(|age| age > std::time::Duration::from_secs(120))
+    {
         return false;
     }
     let Ok(canon) = std::fs::canonicalize(path) else { return false };
+    let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let localized_pictures = home_dir.as_ref().and_then(|h| {
+        let cfg = crate::config::read_file_string(&h.join(".config/user-dirs.dirs"), 64 * 1024).ok()?;
+        Some(crate::recent_files::parse_user_dirs(&cfg, h).pictures)
+    });
     let allowed_roots: Vec<std::path::PathBuf> = [
         Some(std::env::temp_dir()),
         std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from),
-        std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from),
-        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")),
-        std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Pictures")),
+        std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()).map(std::path::PathBuf::from),
+        home_dir.as_ref().map(|h| h.join(".cache")),
+        home_dir.as_ref().map(|h| h.join("Pictures")),
+        localized_pictures,
     ]
     .into_iter()
     .flatten()

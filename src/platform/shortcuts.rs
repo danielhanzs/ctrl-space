@@ -23,11 +23,6 @@ pub fn subscription() -> Subscription<()> {
             let Ok(conn) = crate::bus::session().await else {
                 return futures::future::pending().await;
             };
-            let Ok(portal_owner) =
-                crate::bus::name_owner(&conn, "org.freedesktop.portal.Desktop").await
-            else {
-                return futures::future::pending().await;
-            };
             let Some(session_rand) = crate::host::hex_random::<8>() else {
                 return futures::future::pending().await;
             };
@@ -78,10 +73,24 @@ pub fn subscription() -> Subscription<()> {
             )
             .await;
             if !matches!(bind, Ok(Some(_))) {
+                _ = conn
+                    .call_method(
+                        Some("org.freedesktop.portal.Desktop"),
+                        &session_path,
+                        Some("org.freedesktop.portal.Session"),
+                        "Close",
+                        &(),
+                    )
+                    .await;
                 tracing::info!("GlobalShortcuts BindShortcuts declined or unavailable; use `ctrl-space --toggle`");
                 return futures::future::pending().await;
             }
 
+            let Ok(portal_owner) =
+                crate::bus::name_owner(&conn, "org.freedesktop.portal.Desktop").await
+            else {
+                return futures::future::pending().await;
+            };
             let Ok(rule) = MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
                 .interface("org.freedesktop.portal.GlobalShortcuts")
@@ -97,8 +106,9 @@ pub fn subscription() -> Subscription<()> {
             else {
                 return futures::future::pending().await;
             };
-            while let Some(Ok(msg)) = stream.next().await {
-                if let Ok((_session, shortcut_id, _ts, _opts)) = msg
+            while let Some(res) = stream.next().await {
+                let Ok(msg) = res else { continue };
+                if let Ok((session, shortcut_id, _ts, _opts)) = msg
                     .body()
                     .deserialize::<(
                         zbus::ObjectPath<'_>,
@@ -106,12 +116,22 @@ pub fn subscription() -> Subscription<()> {
                         u64,
                         HashMap<String, OwnedVariant>,
                     )>()
+                    && session == session_path
                     && shortcut_id == SHORTCUT_ID
                     && out.send(()).await.is_err()
                 {
                     break;
                 }
             }
+            _ = conn
+                .call_method(
+                    Some("org.freedesktop.portal.Desktop"),
+                    &session_path,
+                    Some("org.freedesktop.portal.Session"),
+                    "Close",
+                    &(),
+                )
+                .await;
             futures::future::pending().await
         })
     })

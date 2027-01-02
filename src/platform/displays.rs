@@ -32,7 +32,8 @@ pub fn backend_for(desktop: Desktop, have: &dyn Fn(&str) -> bool) -> Option<Disp
 }
 
 pub fn backend() -> Option<DisplayBackend> {
-    backend_for(env().desktop, &on_path)
+    static BACKEND: std::sync::OnceLock<Option<DisplayBackend>> = std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| backend_for(env().desktop, &on_path))
 }
 
 pub fn parse_kde(json: &str) -> Vec<Display> {
@@ -53,7 +54,8 @@ pub fn parse_kde(json: &str) -> Vec<Display> {
                 o.get("pos").and_then(|p| p.get("y")).and_then(Value::as_i64).unwrap_or(0) as i32,
             );
             let rot = o.get("rotation").and_then(Value::as_u64).unwrap_or(1);
-            let rotated = matches!(rot, 2 | 4 | 8 | 16);
+            // KDE KScreen::Output::Rotation: 1=None, 2=Left(90°), 4=Inverted(180°), 8=Right(270°).
+            let rotated = matches!(rot, 2 | 8);
             let current_id = o.get("currentModeId").and_then(Value::as_str);
             let mode = o
                 .get("modes")
@@ -409,5 +411,13 @@ mod tests {
         let wlr = r#"[{"name":"DP-3","description":"Acer","enabled":false,"scale":1.0,"position":{"x":0,"y":0},"transform":"90","modes":[{"width":1920,"height":1080,"refresh":60.0,"current":true}]}]"#;
         let d = parse_wlr_randr(wlr);
         assert_eq!((d[0].name.as_str(), d[0].enabled, d[0].rotated, d[0].mode), ("DP-3", false, true, Some((1920, 1080, 60000))));
+    }
+
+    #[test]
+    fn kde_rotation_180_does_not_swap_dimensions() {
+        let json = r#"{"outputs":[{"name":"DP-1","enabled":true,"scale":1.0,"rotation":4,"pos":{"x":0,"y":0},"currentModeId":"1","modes":[{"id":"1","size":{"width":1920,"height":1080},"refreshRate":60.0}]}]}"#;
+        let list = parse_kde(json);
+        assert_eq!(list.len(), 1);
+        assert!(!list[0].rotated);
     }
 }

@@ -27,7 +27,8 @@ pub fn write_backend_for(desktop: Desktop, have: &dyn Fn(&str) -> bool) -> Optio
 }
 
 pub fn write_backend() -> Option<DarkWriteBackend> {
-    write_backend_for(env().desktop, &on_path)
+    static BACKEND: std::sync::OnceLock<Option<DarkWriteBackend>> = std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| write_backend_for(env().desktop, &on_path))
 }
 
 pub async fn set_dark(dark: bool) {
@@ -87,51 +88,100 @@ pub fn color_scheme() -> Subscription<bool> {
             let Ok(conn) = crate::bus::session().await else {
                 return futures::future::pending().await;
             };
-            let owner = crate::bus::name_owner(&conn, "org.freedesktop.portal.Desktop").await.ok();
-            if let Ok(reply) = conn
-                .call_method(
-                    Some("org.freedesktop.portal.Desktop"),
-                    "/org/freedesktop/portal/desktop",
-                    Some("org.freedesktop.portal.Settings"),
-                    "ReadOne",
-                    &("org.freedesktop.appearance", "color-scheme"),
-                )
-                .await
-                && let Ok(val) = reply.body().deserialize::<OwnedVariant>()
-                && let Some(n) = variant_to_u32(&val)
-                && let Some(dark) = is_dark(n)
-            {
-                _ = out.send(dark).await;
-            }
-            let rule = {
-                let mut builder = MatchRule::builder()
-                    .msg_type(zbus::message::Type::Signal)
-                    .interface("org.freedesktop.portal.Settings")
-                    .member("SettingChanged")
-                    .path("/org/freedesktop/portal/desktop");
-                if let Some(ref o) = owner {
-                    builder = builder.sender(o.as_str());
-                }
-                builder.build()
+            let mut owner = crate::bus::name_owner(&conn, "org.freedesktop.portal.Desktop").await.ok();
+            let owner_rule = MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .sender("org.freedesktop.DBus")
+                .interface("org.freedesktop.DBus")
+                .member("NameOwnerChanged")
+                .arg(0, "org.freedesktop.portal.Desktop")
+                .build()
+                .ok();
+            let mut owner_stream = match owner_rule {
+                Some(r) => MessageStream::for_match_rule(r, &conn, std::num::NonZero::new(4)).await.ok(),
+                None => None,
             };
-            let Ok(rule) = rule else {
-                return futures::future::pending().await;
-            };
-            let Ok(mut stream) = MessageStream::for_match_rule(rule, &conn, std::num::NonZero::new(8)).await else {
-                return futures::future::pending().await;
-            };
-            while let Some(Ok(msg)) = stream.next().await {
-                if let Ok((ns, key, val)) = msg.body().deserialize::<(String, String, OwnedVariant)>()
-                    && ns == "org.freedesktop.appearance"
-                    && key == "color-scheme"
+            loop {
+                if owner.is_some()
+                    && let Ok(reply) = conn
+                        .call_method(
+                            Some("org.freedesktop.portal.Desktop"),
+                            "/org/freedesktop/portal/desktop",
+                            Some("org.freedesktop.portal.Settings"),
+                            "ReadOne",
+                            &("org.freedesktop.appearance", "color-scheme"),
+                        )
+                        .await
+                    && let Ok(val) = reply.body().deserialize::<OwnedVariant>()
                     && let Some(n) = variant_to_u32(&val)
                     && let Some(dark) = is_dark(n)
                     && out.send(dark).await.is_err()
                 {
-                    break;
+                    return;
+                }
+                let mut stream = if let Some(ref o) = owner {
+                    let Ok(rule) = MatchRule::builder()
+                        .msg_type(zbus::message::Type::Signal)
+                        .interface("org.freedesktop.portal.Settings")
+                        .member("SettingChanged")
+                        .path("/org/freedesktop/portal/desktop")
+                        .sender(o.as_str())
+                        .build()
+                    else {
+                        return futures::future::pending().await;
+                    };
+                    MessageStream::for_match_rule(rule, &conn, std::num::NonZero::new(8)).await.ok()
+                } else {
+                    None
+                };
+                let mut owner_rebind = false;
+                loop {
+                    tokio::select! {
+                        msg = async {
+                            match stream.as_mut() {
+                                Some(s) => s.next().await,
+                                None => futures::future::pending().await,
+                            }
+                        } => {
+                            let Some(Ok(msg)) = msg else { break };
+                            if let Ok((ns, key, val)) = msg.body().deserialize::<(String, String, OwnedVariant)>()
+                                && ns == "org.freedesktop.appearance"
+                                && key == "color-scheme"
+                                && let Some(n) = variant_to_u32(&val)
+                                && let Some(dark) = is_dark(n)
+                                && out.send(dark).await.is_err()
+                            {
+                                return;
+                            }
+                        }
+                        changed = async {
+                            match owner_stream.as_mut() {
+                                Some(s) => s.next().await,
+                                None => futures::future::pending().await,
+                            }
+                        } => {
+                            match changed {
+                                Some(Ok(msg)) => {
+                                    if let Ok((_name, _old, new_owner)) = msg.body().deserialize::<(String, String, String)>() {
+                                        owner = if new_owner.is_empty() {
+                                            None
+                                        } else {
+                                            zbus::names::OwnedUniqueName::try_from(new_owner).ok()
+                                        };
+                                        owner_rebind = true;
+                                        break;
+                                    }
+                                }
+                                Some(Err(_)) => {}
+                                None => owner_stream = None,
+                            }
+                        }
+                    }
+                }
+                if !owner_rebind {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 }
             }
-            futures::future::pending().await
         })
     })
 }

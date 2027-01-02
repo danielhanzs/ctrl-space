@@ -29,7 +29,8 @@ pub fn backend_for(desktop: Desktop, have: &dyn Fn(&str) -> bool) -> Option<Keyb
 }
 
 pub fn backend() -> Option<KeyboardBackend> {
-    backend_for(env().desktop, &on_path)
+    static BACKEND: std::sync::OnceLock<Option<KeyboardBackend>> = std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| backend_for(env().desktop, &on_path))
 }
 
 pub fn parse_hyprland_devices(json: &str) -> (Vec<Layout>, Option<u32>) {
@@ -52,23 +53,25 @@ pub fn parse_hyprland_devices(json: &str) -> (Vec<Layout>, Option<u32>) {
         .get("active_layout_index")
         .and_then(Value::as_u64)
         .map(|n| n as u32);
-    let mut variant_iter = variants.split(',');
     let layouts: Vec<Layout> = codes
         .split(',')
-        .map(str::trim)
-        .filter(|c| !c.is_empty())
-        .map(|code| {
-            let variant = variant_iter.next().unwrap_or("").trim().to_string();
+        .zip(variants.split(',').chain(std::iter::repeat("")))
+        .filter_map(|(code, variant)| {
+            let code = code.trim();
+            if code.is_empty() {
+                return None;
+            }
+            let variant = variant.trim().to_string();
             let name = if variant.is_empty() {
                 code.to_uppercase()
             } else {
                 format!("{} ({variant})", code.to_uppercase())
             };
-            Layout {
+            Some(Layout {
                 code: code.to_string(),
                 variant,
                 name,
-            }
+            })
         })
         .collect();
     (layouts, active_idx)
@@ -140,7 +143,12 @@ pub fn parse_niri_layouts(json: &str) -> (Vec<Layout>, Option<u32>) {
 
 pub async fn read() -> (Vec<Layout>, Option<u32>) {
     match backend() {
-        Some(KeyboardBackend::Cosmic) => (crate::keyboard::layouts(), None),
+        Some(KeyboardBackend::Cosmic) => (
+            tokio::task::spawn_blocking(crate::keyboard::layouts)
+                .await
+                .unwrap_or_default(),
+            None,
+        ),
         Some(KeyboardBackend::Kde) => {
             let Ok(conn) = crate::bus::session().await else {
                 return (Vec::new(), None);

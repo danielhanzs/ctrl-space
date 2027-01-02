@@ -55,6 +55,8 @@ fn made_up(app: &mut App) {
     _ = app.update(Message::Usage(usage::preview()));
     app.cpu_history = (0..60).map(|n| 0.5 + 0.4 * (n as f32 / 6.0).sin()).collect();
     app.net_history = (0..60).map(|n| 2e6 * (1.0 + (n as f64 / 4.0).cos())).collect();
+    app.refresh_curves();
+    app.refresh_weather_alert();
     app.load = system::Load { cpu: 0.42, down: 3.2e6, up: 4.1e5 };
     app.battery = Some(BatteryState { percent: 64.0, charging: false, filling: false, left: Some(Duration::from_secs(3 * 3600)) });
     // What the pages list: networks, devices, outputs, screens.
@@ -618,7 +620,7 @@ fn the_tasks_tree_is_dragged_together() {
     _ = app.update(Message::CompleteTask("To-do 1".into()));
     assert_eq!(app.prefs.task_under, vec![(todo(2), group.clone())]);
     // A click on the group folds it.
-    drag(&mut app, group.clone(), Some(group.clone()));
+    drag(&mut app, group.clone(), Some(group));
     assert!(app.prefs.task_groups[0].closed);
     assert_eq!(tasks::tree(app.tasks.as_deref().unwrap(), &app.prefs.task_groups, &app.prefs.task_under, None).len(), 11);
     _ = app.update(Message::RemoveTaskGroup(app.prefs.task_groups[0].id));

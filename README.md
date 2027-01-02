@@ -194,6 +194,36 @@ To build a Flatpak yourself, see [docs/development.md](docs/development.md#flatp
 
 </details>
 
+<details>
+<summary><b>Configuration &amp; uninstalling (including Flatpak)</b></summary>
+
+Ctrl Space stores its settings in two places:
+
+- **Shared COSMIC config** (layout, cards, toggles):
+  `~/.config/cosmic/io.github.danielhanzs.CosmicExtAppletCtrlSpace/`
+- **Private data** (custom tiles, script cards, notes, alarms, credentials):
+  - Native install: `~/.config/io.github.danielhanzs.CosmicExtAppletCtrlSpace/`
+  - Flatpak install: `~/.var/app/io.github.danielhanzs.CosmicExtAppletCtrlSpace/config/io.github.danielhanzs.CosmicExtAppletCtrlSpace/`
+- **Cache:** `~/.cache/io.github.danielhanzs.CosmicExtAppletCtrlSpace/`
+
+Because the Flatpak shares `--filesystem=xdg-config/cosmic:rw` with the COSMIC
+desktop, `flatpak uninstall --delete-data` only removes the private Flatpak
+folder under `~/.var/app/` and leaves the shared COSMIC config folder intact.
+To completely reset or remove all settings after uninstalling the Flatpak:
+
+```sh
+rm -r ~/.config/cosmic/io.github.danielhanzs.CosmicExtAppletCtrlSpace
+```
+
+You can also open the settings window directly at any time with:
+
+```sh
+cosmic-ext-applet-ctrl-space --settings
+flatpak run io.github.danielhanzs.CosmicExtAppletCtrlSpace --settings
+```
+
+</details>
+
 **2. Add it to the panel:** **COSMIC Settings → Desktop → Panel → Applets →
 Add applet → Ctrl Space**.
 
@@ -204,8 +234,9 @@ Ctrl Space needs COSMIC 1.11 or newer. A few parts need extra packages:
 
 - **Calendar and to-dos:** `evolution-data-server` and `gnome-online-accounts-gtk`.
   Add your Google, Microsoft or Nextcloud account there.
-- **External monitor brightness:** `ddcutil`. Then run
-  `sudo usermod -aG i2c "$USER"` and log out and back in.
+- **External monitor brightness:** native over `/dev/i2c-*` — run
+  `sudo usermod -aG i2c "$USER"` and log out and back in (`ddcutil` is only
+  needed as a fallback in Flatpak).
 - **Docker:** Docker with Compose, working without `sudo`.
 - **Virtual machines:** libvirt and `virt-viewer`.
 - **Game Mode:** `gamemode`.

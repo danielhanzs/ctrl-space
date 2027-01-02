@@ -24,7 +24,8 @@ pub fn backend_for(desktop: Desktop, have: &dyn Fn(&str) -> bool) -> Option<Comp
 }
 
 pub fn backend() -> Option<CompositorBackend> {
-    backend_for(env().desktop, &on_path)
+    static BACKEND: std::sync::OnceLock<Option<CompositorBackend>> = std::sync::OnceLock::new();
+    *BACKEND.get_or_init(|| backend_for(env().desktop, &on_path))
 }
 
 pub fn parse_sway_touchpad(json: &str) -> Option<bool> {
@@ -43,7 +44,10 @@ pub fn parse_sway_touchpad(json: &str) -> Option<bool> {
 
 pub async fn read_touchpad() -> Option<bool> {
     match backend()? {
-        CompositorBackend::Cosmic => crate::desktop::touchpad(),
+        CompositorBackend::Cosmic => tokio::task::spawn_blocking(crate::desktop::touchpad)
+            .await
+            .ok()
+            .flatten(),
         CompositorBackend::Sway => crate::host::output("swaymsg", &["-t", "get_inputs"], 5)
             .await
             .ok()

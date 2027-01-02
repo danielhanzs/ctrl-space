@@ -69,7 +69,7 @@ pub fn strip_ansi(s: &str) -> String {
             match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    while let Some(next) = chars.next() {
+                    for next in chars.by_ref() {
                         if ('\u{40}'..='\u{7e}').contains(&next) {
                             break;
                         }
@@ -120,6 +120,9 @@ pub fn parse(stdout: &str) -> Output {
     if let Some(title) = &mut out.title {
         *title = strip_ansi(title);
     }
+    if let Some(icon) = &mut out.icon {
+        *icon = strip_ansi(icon);
+    }
     for s in [&mut out.title, &mut out.icon].into_iter().flatten() {
         cap(s, 60);
     }
@@ -133,6 +136,10 @@ pub fn parse(stdout: &str) -> Output {
             line.text = strip_ansi(&line.text);
         }
         cap(&mut line.text, 120);
+        if let Some(icon) = &mut line.icon {
+            *icon = strip_ansi(icon);
+            cap(icon, 60);
+        }
         if let Some(detail) = &mut line.detail {
             *detail = strip_ansi(detail);
             cap(detail, 120);
@@ -140,12 +147,20 @@ pub fn parse(stdout: &str) -> Output {
         if let Some(copy) = &mut line.copy {
             cap(copy, 400);
         }
+        if let Some(cmd) = &mut line.command {
+            cap(cmd, 4096);
+        }
     }
     out.actions.truncate(6);
     out.actions.retain(|a| !a.command.trim().is_empty());
     for a in &mut out.actions {
         a.label = strip_ansi(&a.label);
         cap(&mut a.label, 30);
+        if let Some(icon) = &mut a.icon {
+            *icon = strip_ansi(icon);
+            cap(icon, 60);
+        }
+        cap(&mut a.command, 4096);
     }
     out.progress = out.progress.filter(|p| p.is_finite()).map(|p| p.clamp(0.0, 1.0));
     out

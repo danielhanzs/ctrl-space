@@ -194,20 +194,34 @@ fn text(settings: &Settings, group: &str, key: &str) -> Option<String> {
 pub async fn network() -> zbus::Result<Network> {
     let conn = crate::bus::system().await?;
     let nm: NmProxy = proxy(&conn, None).await?;
+    let list: NmSettingsProxy = proxy(&conn, None).await?;
+    let (wifi_enabled, saved_paths, active_paths, device_paths) = tokio::try_join!(
+        nm.wireless_enabled(),
+        list.list_connections(),
+        nm.active_connections(),
+        nm.get_devices(),
+    )?;
     let mut net = Network {
-        wifi_enabled: nm.wireless_enabled().await?,
+        wifi_enabled,
         ..Default::default()
     };
 
-    // Saved connections: VPNs, and Wi-Fi networks by SSID.
+    // Saved connections: fetch settings concurrently (bounded) instead of serially.
     let mut saved_wifi = HashMap::new();
     let mut vpns = HashMap::new();
-    let list: NmSettingsProxy = proxy(&conn, None).await?;
-    // Objects can go between listing and reading them: those are skipped,
-    // not the whole snapshot.
-    for path in list.list_connections().await? {
-        let Ok(connection) = proxy::<NmConnectionProxy>(&conn, Some(path.clone())).await else { continue };
-        let Ok(settings) = connection.get_settings().await else { continue };
+    let saved_results: Vec<_> = futures::stream::iter(saved_paths)
+        .map(|path| {
+            let conn = conn.clone();
+            async move {
+                let connection = proxy::<NmConnectionProxy>(&conn, Some(path.clone())).await.ok()?;
+                let settings = connection.get_settings().await.ok()?;
+                Some((path, settings))
+            }
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    for (path, settings) in saved_results.into_iter().flatten() {
         let name = text(&settings, "connection", "id").unwrap_or_default();
         let last_used = settings
             .get("connection")
@@ -235,11 +249,24 @@ pub async fn network() -> zbus::Result<Network> {
         }
     }
 
-    for path in nm.active_connections().await? {
-        let Ok(active) = proxy::<NmActiveProxy>(&conn, Some(path.clone())).await else { continue };
-        let Ok(kind) = active.kind().await else { continue };
-        let up = active.state().await.unwrap_or(0) == 2;
-        let saved = active.connection().await.ok();
+    let active_results: Vec<_> = futures::stream::iter(active_paths)
+        .map(|path| {
+            let conn = conn.clone();
+            async move {
+                let active = proxy::<NmActiveProxy>(&conn, Some(path.clone())).await.ok()?;
+                let (kind, state, saved, id) = tokio::join!(
+                    active.kind(),
+                    active.state(),
+                    active.connection(),
+                    active.id(),
+                );
+                Some((path, kind.ok()?, state.unwrap_or(0) == 2, saved.ok(), id.unwrap_or_default()))
+            }
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    for (path, kind, up, saved, id) in active_results.into_iter().flatten() {
         if let Some(hotspot) = net.hotspot.as_mut().filter(|h| saved.as_ref() == Some(&h.path)) {
             hotspot.active = Some(path);
             continue;
@@ -254,7 +281,7 @@ pub async fn network() -> zbus::Result<Network> {
             // traffic takes.
             "802-3-ethernet" | "802-11-wireless" if up && net.primary.as_ref().is_none_or(|p| !p.wired && kind == "802-3-ethernet") => {
                 net.primary = Some(Primary {
-                    name: active.id().await.unwrap_or_default(),
+                    name: id,
                     wired: kind == "802-3-ethernet",
                 });
             }
@@ -264,7 +291,7 @@ pub async fn network() -> zbus::Result<Network> {
     net.vpns = vpns.into_values().collect();
     net.vpns.sort_by_key(|v| (std::cmp::Reverse(v.last_used), v.name.clone()));
 
-    for device in nm.get_devices().await? {
+    for device in device_paths {
         let Ok(device_proxy) = proxy::<NmDeviceProxy>(&conn, Some(device.clone())).await else { continue };
         let Ok(kind) = device_proxy.device_type().await else { continue };
         // 2: Wi-Fi.
@@ -272,17 +299,43 @@ pub async fn network() -> zbus::Result<Network> {
             continue;
         }
         let Ok(wireless) = proxy::<NmWirelessProxy>(&conn, Some(device.clone())).await else { continue };
-        let current = wireless.active_access_point().await.ok();
+        let (current, ap_paths) = tokio::join!(wireless.active_access_point(), wireless.access_points());
+        let current = current.ok();
+        let ap_paths = ap_paths.unwrap_or_default();
+        // Fetch all AP properties in 1 GetAll round-trip per AP, 16 concurrently.
+        let ap_results: Vec<_> = futures::stream::iter(ap_paths)
+            .map(|ap_path| {
+                let conn = conn.clone();
+                async move {
+                    let reply = conn
+                        .call_method(
+                            Some("org.freedesktop.NetworkManager"),
+                            &ap_path,
+                            Some("org.freedesktop.DBus.Properties"),
+                            "GetAll",
+                            &("org.freedesktop.NetworkManager.AccessPoint",),
+                        )
+                        .await
+                        .ok()?;
+                    let props: HashMap<String, OwnedVariant> = reply.body().deserialize().ok()?;
+                    let ssid_bytes = props
+                        .get("Ssid")
+                        .and_then(|v| Vec::<u8>::try_from(v.try_clone().ok()?).ok())?;
+                    if ssid_bytes.is_empty() {
+                        return None;
+                    }
+                    let ssid = String::from_utf8_lossy(&ssid_bytes).into_owned();
+                    let strength = props.get("Strength").and_then(|v| u8::try_from(v).ok()).unwrap_or(0);
+                    let wpa = props.get("WpaFlags").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                    let rsn = props.get("RsnFlags").and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                    Some((ap_path, ssid, strength, wpa != 0 || rsn != 0))
+                }
+            })
+            .buffer_unordered(16)
+            .collect()
+            .await;
         let mut seen = HashMap::<String, AccessPoint>::new();
-        for ap_path in wireless.access_points().await.unwrap_or_default() {
-            let Ok(ap) = proxy::<NmAccessPointProxy>(&conn, Some(ap_path.clone())).await else { continue };
-            let Ok(ssid) = ap.ssid().await else { continue };
-            if ssid.is_empty() {
-                continue;
-            }
-            let ssid = String::from_utf8_lossy(&ssid).into_owned();
-            let strength = ap.strength().await.unwrap_or(0);
-            let secure = ap.wpa_flags().await.unwrap_or(0) != 0 || ap.rsn_flags().await.unwrap_or(0) != 0;
+        for (ap_path, ssid, strength, secure) in ap_results.into_iter().flatten() {
             let active = current.as_ref() == Some(&ap_path);
             // One entry per network: the strongest access point, or the one in use.
             if seen.get(&ssid).is_some_and(|old| old.active || old.strength >= strength) && !active {
@@ -334,7 +387,11 @@ pub async fn start_hotspot(device: OwnedObjectPath, saved: Option<OwnedObjectPat
     if let Some(saved) = saved {
         return nm.activate_connection(&saved, &device, &root()).await.map(drop);
     }
-    let host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_string();
+    let host = tokio::fs::read_to_string("/proc/sys/kernel/hostname")
+        .await
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     // SSIDs are at most 32 bytes: cut a long host name on a character boundary.
     let mut ssid = if host.is_empty() { "Ctrl Space".to_string() } else { host };
     while ssid.len() > 32 {
@@ -430,12 +487,12 @@ pub async fn bluetooth() -> zbus::Result<Bluetooth> {
     };
     let mut bt = Bluetooth::default();
     for (path, ifaces) in &objects {
-        if let Some(adapter) = ifaces.get("org.bluez.Adapter1") {
-            if bt.adapter.is_none() {
-                bt.adapter = Some(path.clone());
-                bt.powered = flag(adapter, "Powered");
-                bt.discovering = flag(adapter, "Discovering");
-            }
+        if let Some(adapter) = ifaces.get("org.bluez.Adapter1")
+            && bt.adapter.is_none()
+        {
+            bt.adapter = Some(path.clone());
+            bt.powered = flag(adapter, "Powered");
+            bt.discovering = flag(adapter, "Discovering");
         }
         if let Some(device) = ifaces.get("org.bluez.Device1") {
             let paired = flag(device, "Paired");
@@ -494,7 +551,8 @@ pub async fn set_bluetooth(adapter: OwnedObjectPath, on: bool) -> zbus::Result<(
     if !on {
         return set_property(&conn, "org.bluez", &adapter, "org.bluez.Adapter1", "Powered", false.into()).await;
     }
-    if let Err(e) = rfkill_unblock_bluetooth() {
+    let rfkill = tokio::task::spawn_blocking(rfkill_unblock_bluetooth).await;
+    if let Err(e) = rfkill.unwrap_or_else(|e| Err(std::io::Error::other(e))) {
         // In the Flatpak that device isn't there: the host's rfkill then.
         if crate::host::output("rfkill", &["unblock", "bluetooth"], 3).await.is_err() {
             tracing::warn!("rfkill unblock: {e}");
@@ -665,17 +723,26 @@ pub async fn battery_health() -> Option<BatteryHealth> {
     for path in proxy::<UPowerProxy>(&conn, None).await.ok()?.enumerate_devices().await.ok()? {
         let Ok(device) = proxy::<UPowerDeviceProxy>(&conn, Some(path)).await else { continue };
         // 2: a battery; one that powers the computer.
-        if device.kind().await.ok() != Some(2) || device.power_supply().await.ok() != Some(true) {
+        let (kind, supply) = tokio::join!(device.kind(), device.power_supply());
+        if kind.ok() != Some(2) || supply.ok() != Some(true) {
             continue;
         }
-        let (full, design) = (device.energy_full().await.unwrap_or(0.0), device.energy_full_design().await.unwrap_or(0.0));
+        let (full, design, cycles, rate, state, history) = tokio::join!(
+            device.energy_full(),
+            device.energy_full_design(),
+            device.charge_cycles(),
+            device.energy_rate(),
+            device.state(),
+            device.get_history("charge", 86400, 120),
+        );
+        let (full, design) = (full.unwrap_or(0.0), design.unwrap_or(0.0));
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32);
         return Some(BatteryHealth {
             health: (full > 0.0 && design > 0.0).then(|| full / design),
-            cycles: device.charge_cycles().await.ok().filter(|c| *c > 0),
-            rate: device.energy_rate().await.unwrap_or(0.0),
-            charging: device.state().await.ok() == Some(1),
-            history: charge_curve(&device.get_history("charge", 86400, 120).await.unwrap_or_default(), now),
+            cycles: cycles.ok().filter(|c| *c > 0),
+            rate: rate.unwrap_or(0.0),
+            charging: state.ok() == Some(1),
+            history: charge_curve(&history.unwrap_or_default(), now),
         });
     }
     None
@@ -719,25 +786,35 @@ fn peripheral_icon(kind: u32) -> &'static str {
 
 pub async fn peripherals() -> zbus::Result<Vec<Peripheral>> {
     let conn = crate::bus::system().await?;
-    let mut found = Vec::new();
-    for path in proxy::<UPowerProxy>(&conn, None).await?.enumerate_devices().await? {
-        let Ok(device) = proxy::<UPowerDeviceProxy>(&conn, Some(path)).await else { continue };
-        // The computer's own batteries and power lines supply it; these don't.
-        let (Ok(false), Ok(kind)) = (device.power_supply().await, device.kind().await) else { continue };
-        // 1: line power, 2: battery, 3: UPS, 4: monitor.
-        if kind <= 4 {
-            continue;
-        }
-        let percent = device.percentage().await.unwrap_or(0.0);
-        if percent <= 0.0 {
-            continue;
-        }
-        found.push(Peripheral {
-            name: device.model().await.unwrap_or_default(),
-            icon: peripheral_icon(kind),
-            percent,
-        });
-    }
+    let paths = proxy::<UPowerProxy>(&conn, None).await?.enumerate_devices().await?;
+    let mut found: Vec<Peripheral> = futures::stream::iter(paths)
+        .map(|path| {
+            let conn = conn.clone();
+            async move {
+                let device = proxy::<UPowerDeviceProxy>(&conn, Some(path)).await.ok()?;
+                // The computer's own batteries and power lines supply it; these don't.
+                let (supply, kind) = tokio::join!(device.power_supply(), device.kind());
+                let (Ok(false), Ok(kind)) = (supply, kind) else { return None };
+                // 1: line power, 2: battery, 3: UPS, 4: monitor.
+                if kind <= 4 {
+                    return None;
+                }
+                let (percent, model) = tokio::join!(device.percentage(), device.model());
+                let percent = percent.unwrap_or(0.0);
+                if percent <= 0.0 {
+                    return None;
+                }
+                Some(Peripheral {
+                    name: model.unwrap_or_default(),
+                    icon: peripheral_icon(kind),
+                    percent,
+                })
+            }
+        })
+        .buffer_unordered(8)
+        .filter_map(futures::future::ready)
+        .collect()
+        .await;
     found.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(found)
 }
@@ -802,31 +879,43 @@ trait SettingsDaemon {
 
 /// The screen's brightness, 0 to 1, if it can be set.
 pub async fn brightness() -> zbus::Result<Option<f32>> {
-    use crate::platform::brightness::{Brightness, backend, read_device, read_kde_powerdevil};
+    use crate::platform::brightness::{Brightness, backend, read_any_backlight, read_device, read_kde_powerdevil};
     match backend() {
         Some(Brightness::Cosmic) => {
-            let conn = crate::bus::session().await?;
-            let daemon: SettingsDaemonProxy = proxy(&conn, None).await?;
-            let max = daemon.max_display_brightness().await?;
-            if max <= 0 {
-                return Ok(None);
+            if let Ok(conn) = crate::bus::session().await
+                && let Ok(daemon) = proxy::<SettingsDaemonProxy>(&conn, None).await
+                && let (Ok(max), Ok(cur)) = (daemon.max_display_brightness().await, daemon.display_brightness().await)
+                && max > 0
+                && cur >= 0
+            {
+                return Ok(Some((cur as f32 / max as f32).clamp(0.0, 1.0)));
             }
-            Ok(Some(daemon.display_brightness().await? as f32 / max as f32))
+            Ok(tokio::task::spawn_blocking(read_any_backlight).await.ok().flatten())
         }
-        Some(Brightness::Backlight { device }) => Ok(read_device(device)),
+        Some(Brightness::Backlight { device }) => {
+            let device = device.clone();
+            Ok(tokio::task::spawn_blocking(move || read_device(&device)).await.ok().flatten())
+        }
         Some(Brightness::KdePowerDevil) => Ok(read_kde_powerdevil().await),
         None => Ok(None),
     }
 }
 
 pub async fn set_brightness(level: f32) -> zbus::Result<()> {
-    use crate::platform::brightness::{Brightness, backend, set_backlight, set_kde_powerdevil};
+    use crate::platform::brightness::{Brightness, backend, set_any_backlight, set_backlight, set_kde_powerdevil};
     match backend() {
         Some(Brightness::Cosmic) => {
-            let conn = crate::bus::session().await?;
-            let daemon: SettingsDaemonProxy = proxy(&conn, None).await?;
-            let max = daemon.max_display_brightness().await?;
-            daemon.set_display_brightness((level * max as f32).round().max(1.0) as i32).await
+            if let Ok(conn) = crate::bus::session().await
+                && let Ok(daemon) = proxy::<SettingsDaemonProxy>(&conn, None).await
+                && let Ok(max) = daemon.max_display_brightness().await
+                && max > 0
+            {
+                let clamped = level.clamp(0.0, 1.0);
+                if daemon.set_display_brightness((clamped * max as f32).round().max(1.0) as i32).await.is_ok() {
+                    return Ok(());
+                }
+            }
+            set_any_backlight(level).await
         }
         Some(Brightness::Backlight { device }) => set_backlight(device, level).await,
         Some(Brightness::KdePowerDevil) => set_kde_powerdevil(level).await,
@@ -880,7 +969,8 @@ pub fn changes() -> Subscription<Source> {
             for (conn, path, source) in watch {
                 let rule = MatchRule::builder().msg_type(zbus::message::Type::Signal);
                 let rule = if path == "/" {
-                    rule.path("/").interface("org.freedesktop.DBus.ObjectManager")
+                    rule.path("/")
+                        .interface("org.freedesktop.DBus.ObjectManager")
                 } else {
                     rule.path_namespace(path)
                 };
@@ -894,6 +984,24 @@ pub fn changes() -> Subscription<Source> {
                                     && p.as_str().starts_with("/org/freedesktop/NetworkManager/AccessPoint/")
                                 {
                                     return false;
+                                }
+                                // Keep ObjectManager signals working across bluetoothd restarts
+                                // while ignoring unrelated daemons (fwupd, ModemManager, etc.).
+                                if path == "/" {
+                                    let obj = match m.header().member().map(|mem| mem.as_str()) {
+                                        Some("InterfacesAdded") => m
+                                            .body()
+                                            .deserialize::<(OwnedObjectPath, Settings)>()
+                                            .ok()
+                                            .map(|(p, _)| p),
+                                        Some("InterfacesRemoved") => m
+                                            .body()
+                                            .deserialize::<(OwnedObjectPath, Vec<String>)>()
+                                            .ok()
+                                            .map(|(p, _)| p),
+                                        _ => None,
+                                    };
+                                    return obj.is_some_and(|p| p.as_str().starts_with("/org/bluez"));
                                 }
                                 true
                             });
@@ -921,14 +1029,28 @@ pub fn changes() -> Subscription<Source> {
                 .member("NameOwnerChanged")
                 .arg0ns("org.mpris.MediaPlayer2")
                 .build();
-            if let Ok(gone) = gone {
-                if let Ok(s) = MessageStream::for_match_rule(gone, &session, std::num::NonZero::new(64)).await {
-                    streams.push(s.map(|_| Source::Media).boxed());
-                }
+            if let Ok(gone) = gone
+                && let Ok(s) = MessageStream::for_match_rule(gone, &session, std::num::NonZero::new(64)).await
+            {
+                streams.push(s.map(|_| Source::Media).boxed());
+            }
+            if matches!(crate::platform::brightness::backend(), Some(crate::platform::brightness::Brightness::Cosmic))
+                && let Ok(owner) = MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender("org.freedesktop.DBus")
+                    .interface("org.freedesktop.DBus")
+                    .member("NameOwnerChanged")
+                    .arg(0, "com.system76.CosmicSettingsDaemon")
+                    .build()
+                && let Ok(s) = MessageStream::for_match_rule(owner, &session, std::num::NonZero::new(16)).await
+            {
+                streams.push(s.map(|_| Source::Brightness).boxed());
             }
             let mut all = futures::stream::select_all(streams);
             while let Some(source) = all.next().await {
-                _ = out.send(source).await;
+                if out.send(source).await.is_err() {
+                    return;
+                }
             }
             futures::future::pending().await
         })
@@ -1096,11 +1218,15 @@ const AVATAR_SIZE: u32 = 144;
 fn circular_avatar_rgba(bytes: &[u8], size: u32) -> Option<Vec<u8>> {
     use image::ImageDecoder;
 
-    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
-        .ok()?
-        .into_decoder()
         .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
     let mut img = image::DynamicImage::from_decoder(decoder).ok()?;
     img.apply_orientation(orientation);
@@ -1168,15 +1294,13 @@ pub async fn user() -> Option<User> {
                     .filter(|o| o.status.success() && !o.stdout.is_empty())
                     .map(|o| o.stdout)
             } else {
-                use tokio::io::AsyncReadExt;
-                match tokio::fs::File::open(&file).await {
-                    Ok(f) => {
-                        let mut buf = Vec::new();
-                        (f.take(4_000_000).read_to_end(&mut buf).await.is_ok() && !buf.is_empty())
-                            .then_some(buf)
-                    }
-                    Err(_) => None,
-                }
+                let file = std::path::PathBuf::from(file);
+                // Follow symlinks: `~/.face` and pixmap avatars are often symlinks.
+                tokio::task::spawn_blocking(move || crate::config::read_file_bounded(&file, 4_000_000).ok())
+                    .await
+                    .ok()
+                    .flatten()
+                    .filter(|b| !b.is_empty())
             };
             match bytes {
                 Some(data) => tokio::task::spawn_blocking(move || circular_avatar(&data)).await.ok().flatten(),
@@ -1363,23 +1487,27 @@ pub async fn details() -> Option<Details> {
                 .filter(|p| p.as_str() != "/")
         }
     };
-    let mut details = Details { name: active.id().await.unwrap_or_default(), ..Default::default() };
-    if let Some(ip4) = config("Ip4Config").await {
-        let first = addresses(get(ip4.clone(), "org.freedesktop.NetworkManager.IP4Config", "AddressData").await).into_iter().next();
-        details.ipv4 = first.map(|(a, p)| p.map_or(a.clone(), |p| format!("{a}/{p}")));
-        details.gateway = get(ip4.clone(), "org.freedesktop.NetworkManager.IP4Config", "Gateway")
-            .await
+    let (name, ip4, ip6) = tokio::join!(active.id(), config("Ip4Config"), config("Ip6Config"));
+    let mut details = Details { name: name.unwrap_or_default(), ..Default::default() };
+    if let Some(ip4) = ip4 {
+        let (addr_v, gw_v, dns_v) = tokio::join!(
+            get(ip4.clone(), "org.freedesktop.NetworkManager.IP4Config", "AddressData"),
+            get(ip4.clone(), "org.freedesktop.NetworkManager.IP4Config", "Gateway"),
+            get(ip4, "org.freedesktop.NetworkManager.IP4Config", "NameserverData"),
+        );
+        let first = addresses(addr_v).into_iter().next();
+        details.ipv4 = first.map(|(a, p)| p.map_or_else(|| a.clone(), |p| format!("{a}/{p}")));
+        details.gateway = gw_v
             .and_then(|v| String::try_from(v).ok())
             .filter(|g| !g.is_empty());
-        details.dns =
-            addresses(get(ip4, "org.freedesktop.NetworkManager.IP4Config", "NameserverData").await).into_iter().map(|(a, _)| a).collect();
+        details.dns = addresses(dns_v).into_iter().map(|(a, _)| a).collect();
     }
-    if let Some(ip6) = config("Ip6Config").await {
+    if let Some(ip6) = ip6 {
         // The global one, not the link-local.
         details.ipv6 = addresses(get(ip6, "org.freedesktop.NetworkManager.IP6Config", "AddressData").await)
             .into_iter()
             .find(|(a, _)| !a.starts_with("fe80"))
-            .map(|(a, p)| p.map_or(a.clone(), |p| format!("{a}/{p}")));
+            .map(|(a, p)| p.map_or_else(|| a.clone(), |p| format!("{a}/{p}")));
     }
     Some(details)
 }
@@ -1458,12 +1586,34 @@ pub async fn set_charge_limit(battery: OwnedObjectPath, on: bool) -> zbus::Resul
 // ---------------------------------------------------------------- keyboard backlight
 
 /// The keyboard's backlight: its name under /sys/class/leds, and its
-/// level and most, read through the host's files.
+/// level and most. Outside Flatpak reads sysfs directly without spawning a shell.
 pub async fn keyboard_light() -> Option<(String, u32, u32)> {
+    if !crate::host::in_flatpak() {
+        return tokio::task::spawn_blocking(|| {
+            let entries = std::fs::read_dir("/sys/class/leds").ok()?;
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.contains("kbd_backlight") {
+                    continue;
+                }
+                let dir = entry.path();
+                let Ok(max_str) = std::fs::read_to_string(dir.join("max_brightness")) else { continue };
+                let Ok(cur_str) = std::fs::read_to_string(dir.join("brightness")) else { continue };
+                let (Ok(level), Ok(max)) = (cur_str.trim().parse::<u32>(), max_str.trim().parse::<u32>()) else { continue };
+                if max > 0 {
+                    return Some((name, level, max));
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+    }
     let script = "for d in /sys/class/leds/*kbd_backlight*; do [ -r \"$d/max_brightness\" ] && \
                   echo \"${d##*/} $(cat \"$d/brightness\") $(cat \"$d/max_brightness\")\" && break; done";
-    let out = crate::host::command("sh").args(["-c", script]).output().await.ok()?;
-    let line = String::from_utf8_lossy(&out.stdout).lines().next()?.to_string();
+    let out = crate::host::output("sh", &["-c", script], 3).await.ok()?;
+    let line = out.lines().next()?;
     let mut parts = line.split_whitespace();
     let (name, level, max) = (parts.next()?, parts.next()?.parse().ok()?, parts.next()?.parse::<u32>().ok()?);
     (max > 0).then(|| (name.to_string(), level, max))
@@ -1556,7 +1706,7 @@ mod dns_tests {
         assert_eq!(pixel_at(143, 143), [0, 0, 0, 0]);
         assert_eq!(pixel_at(72, 72), [220, 210, 200, 255]);
 
-        let has_antialiased_edge = pixels.chunks_exact(4).any(|p| p[3] > 0 && p[3] < 255);
+        let has_antialiased_edge = pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0 && p[3] < 255);
         assert!(has_antialiased_edge, "expected antialiased boundary pixels");
 
         assert!(circular_avatar_rgba(b"not an image", 144).is_none());

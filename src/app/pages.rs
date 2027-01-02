@@ -4,8 +4,10 @@
 
 use super::*;
 
+type PageToggle = (bool, fn(bool) -> Message);
+
 impl App {
-    pub(super) fn page_header(&self, title: &str, toggle: Option<(bool, fn(bool) -> Message)>) -> Element<'_, Message> {
+    pub(super) fn page_header(&self, title: &str, toggle: Option<PageToggle>) -> Element<'_, Message> {
         let mut row = widget::Row::new()
             .spacing(8)
             .align_y(Alignment::Center)
@@ -66,7 +68,7 @@ impl App {
     /// stays outside the page's padding.
     fn more(&self, label: &'static str, page: &'static [&'static str]) -> Element<'_, Message> {
         let action = crate::platform::commands::Action::Settings(page);
-        if crate::platform::commands::resolve(action).is_none() {
+        if !crate::platform::commands::is_available(action) {
             return widget::space().height(8).into();
         }
         widget::Column::new()

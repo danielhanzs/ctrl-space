@@ -2,6 +2,11 @@
 
 //! Desktop actions mapped to commands through one factory.
 
+use std::{
+    collections::HashMap,
+    sync::{LazyLock, Mutex},
+};
+
 use super::{Desktop, env};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,8 +93,13 @@ pub fn resolve_for(desktop: Desktop, action: Action, have: &dyn Fn(&str) -> bool
             Desktop::Xfce if have("xfce4-screenshooter") => Some(argv(&["xfce4-screenshooter"])),
             Desktop::Lxqt if have("screengrab") => Some(argv(&["screengrab"])),
             Desktop::Budgie if have("budgie-screenshot") => Some(argv(&["budgie-screenshot"])),
-            _ => (have("grim") && have("slurp") && have("sh"))
-                .then(|| argv(&["sh", "-c", "grim -g \"$(slurp)\""])),
+            _ => (have("grim") && have("slurp") && have("sh")).then(|| {
+                argv(&[
+                    "sh",
+                    "-c",
+                    "geom=$(slurp) && [ -n \"$geom\" ] && grim -g \"$geom\" \"${XDG_PICTURES_DIR:-$HOME/Pictures}/screenshot-$(date +%Y%m%d-%H%M%S).png\"",
+                ])
+            }),
         },
         Action::Overview => match desktop {
             Desktop::Cosmic => Some(argv(&["cosmic-workspaces"])),
@@ -135,15 +145,148 @@ pub fn resolve_for(desktop: Desktop, action: Action, have: &dyn Fn(&str) -> bool
 }
 
 pub(crate) fn on_path(program: &str) -> bool {
-    if program.contains('/') {
-        return std::path::Path::new(program).is_file();
+    if crate::host::in_flatpak() {
+        const KNOWN: &[&str] = &[
+            "konsole", "xfce4-terminal", "xdg-terminal-exec", "x-terminal-emulator",
+            "foot", "kitty", "alacritty", "qterminal", "systemsettings",
+            "xfce4-settings-manager", "lxqt-config", "budgie-control-center",
+            "dolphin", "thunar", "pcmanfm-qt", "nemo", "xdg-open", "kate",
+            "mousepad", "featherpad", "plasma-discover", "spectacle",
+            "xfce4-screenshooter", "screengrab", "budgie-screenshot", "grim",
+            "slurp", "sh", "qdbus6", "hyprctl", "swaymsg", "niri", "labwc",
+            "riverctl", "xfce4-session-logout", "lxqt-leave", "budgie-session-quit",
+            "systemctl", "kscreen-doctor", "wlr-randr", "swaync-client", "makoctl",
+            "dunstctl", "plasma-apply-colorscheme", "xfconf-query", "gsettings",
+        ];
+        static HOST_BINS: LazyLock<std::collections::HashSet<String>> = LazyLock::new(|| {
+            let mut cmd = crate::host::blocking("sh");
+            cmd.args([
+                "-c",
+                "for p in \"$@\"; do command -v \"$p\" >/dev/null 2>&1 && printf '%s\\n' \"$p\"; done",
+                "sh",
+            ])
+            .args(KNOWN);
+            let Ok(out) = cmd.output() else {
+                return std::collections::HashSet::new();
+            };
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_string)
+                .collect()
+        });
+        if KNOWN.contains(&program) {
+            return HOST_BINS.contains(program);
+        }
+        static EXTRA_HOST_CACHE: LazyLock<Mutex<HashMap<String, bool>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
+        if let Some(&found) = EXTRA_HOST_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(program) {
+            return found;
+        }
+        let found = crate::host::blocking("sh")
+            .args(["-c", "command -v \"$1\" >/dev/null 2>&1", "sh", program])
+            .status()
+            .is_ok_and(|s| s.success());
+        let mut cache = EXTRA_HOST_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < 256 {
+            cache.insert(program.to_string(), found);
+        }
+        return found;
     }
-    std::env::var_os("PATH").is_some_and(|paths| {
-        std::env::split_paths(&paths).any(|dir| {
-            let candidate = dir.join(program);
-            candidate.is_file()
+
+    static CACHE: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    if let Some(&found) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(program) {
+        return found;
+    }
+    let is_exec = |path: &std::path::Path| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    };
+    let found = if program.contains('/') {
+        is_exec(std::path::Path::new(program))
+    } else {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| is_exec(&dir.join(program)))
         })
-    })
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() < 256 {
+        cache.insert(program.to_string(), found);
+    }
+    found
+}
+
+/// Zero-allocation availability check for UI `view()` paths.
+pub fn is_available(action: Action) -> bool {
+    let desktop = env().desktop;
+    let any = |candidates: &[&str]| candidates.iter().any(|p| on_path(p));
+    match action {
+        Action::Terminal => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("konsole"),
+            Desktop::Xfce => any(&["xfce4-terminal", "xdg-terminal-exec", "x-terminal-emulator", "foot", "kitty", "alacritty"]),
+            Desktop::Lxqt => any(&["qterminal", "xdg-terminal-exec", "x-terminal-emulator", "foot", "kitty", "alacritty"]),
+            _ => any(&["xdg-terminal-exec", "x-terminal-emulator", "foot", "kitty", "alacritty"]),
+        },
+        Action::Settings(_) => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("systemsettings"),
+            Desktop::Xfce => on_path("xfce4-settings-manager"),
+            Desktop::Lxqt => on_path("lxqt-config"),
+            Desktop::Budgie => on_path("budgie-control-center"),
+            _ => false,
+        },
+        Action::Files => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("dolphin"),
+            Desktop::Xfce => on_path("thunar") || on_path("xdg-open"),
+            Desktop::Lxqt => on_path("pcmanfm-qt") || on_path("xdg-open"),
+            Desktop::Budgie => on_path("nemo") || on_path("xdg-open"),
+            _ => on_path("xdg-open"),
+        },
+        Action::TextEditor => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("kate"),
+            Desktop::Xfce => on_path("mousepad"),
+            Desktop::Lxqt => on_path("featherpad"),
+            _ => false,
+        },
+        Action::AppStore => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("plasma-discover"),
+            _ => false,
+        },
+        Action::Screenshot => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("spectacle"),
+            Desktop::Xfce => on_path("xfce4-screenshooter") || (on_path("grim") && on_path("slurp") && on_path("sh")),
+            Desktop::Lxqt => on_path("screengrab") || (on_path("grim") && on_path("slurp") && on_path("sh")),
+            Desktop::Budgie => on_path("budgie-screenshot") || (on_path("grim") && on_path("slurp") && on_path("sh")),
+            _ => on_path("grim") && on_path("slurp") && on_path("sh"),
+        },
+        Action::Overview => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("qdbus6"),
+            _ => false,
+        },
+        Action::LogOut => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("qdbus6"),
+            Desktop::Hyprland => on_path("hyprctl"),
+            Desktop::Sway => on_path("swaymsg"),
+            Desktop::Niri => on_path("niri"),
+            Desktop::Labwc => on_path("labwc"),
+            Desktop::River => on_path("riverctl"),
+            Desktop::Xfce => on_path("xfce4-session-logout"),
+            Desktop::Lxqt => on_path("lxqt-leave"),
+            Desktop::Budgie => on_path("budgie-session-quit"),
+            Desktop::Wayfire | Desktop::Gnome | Desktop::Other => false,
+        },
+        Action::Restart | Action::ShutDown => match desktop {
+            Desktop::Cosmic => true,
+            Desktop::Kde => on_path("qdbus6"),
+            _ => on_path("systemctl"),
+        },
+    }
 }
 
 pub fn resolve(action: Action) -> Option<Vec<String>> {
@@ -152,7 +295,16 @@ pub fn resolve(action: Action) -> Option<Vec<String>> {
 
 pub fn in_terminal(args: &[&str]) -> Option<Vec<String>> {
     let mut cmd = resolve(Action::Terminal)?;
-    cmd.push("-e".into());
+    let base = cmd
+        .first()
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    match base {
+        "xdg-terminal-exec" => {}
+        "xfce4-terminal" => cmd.push("-x".into()),
+        _ => cmd.push("-e".into()),
+    }
     cmd.extend(args.iter().map(|s| (*s).to_string()));
     Some(cmd)
 }
@@ -231,7 +383,11 @@ mod tests {
         let only_grim = |p: &str| matches!(p, "grim" | "slurp" | "sh");
         assert_eq!(
             resolve_for(Desktop::Xfce, Action::Screenshot, &only_grim),
-            Some(vec!["sh".into(), "-c".into(), "grim -g \"$(slurp)\"".into()])
+            Some(vec![
+                "sh".into(),
+                "-c".into(),
+                "geom=$(slurp) && [ -n \"$geom\" ] && grim -g \"$geom\" \"${XDG_PICTURES_DIR:-$HOME/Pictures}/screenshot-$(date +%Y%m%d-%H%M%S).png\"".into(),
+            ])
         );
     }
 }

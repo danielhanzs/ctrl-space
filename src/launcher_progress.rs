@@ -125,7 +125,8 @@ pub fn subscription() -> Subscription<Update> {
             match signals {
                 Ok(mut signals) => {
                     let mut last_sent: HashMap<String, (bool, f32, Instant)> = HashMap::new();
-                    while let Some(Ok(msg)) = signals.next().await {
+                    while let Some(res) = signals.next().await {
+                        let Ok(msg) = res else { continue };
                         if let Ok((uri, props)) =
                             msg.body().deserialize::<(String, HashMap<String, OwnedVariant>)>()
                             && let Some(update) = parse_update(&uri, &props)
@@ -135,19 +136,15 @@ pub fn subscription() -> Subscription<Update> {
                             if !should_emit(prev, update.visible, update.progress, now) {
                                 continue;
                             }
-                            if !update.visible || update.progress >= 1.0 {
-                                last_sent.remove(&update.app_uri);
-                            } else {
-                                if last_sent.len() >= MAX_TRACKED_APPS
-                                    && !last_sent.contains_key(&update.app_uri)
-                                {
-                                    last_sent.clear();
-                                }
-                                last_sent.insert(
-                                    update.app_uri.clone(),
-                                    (update.visible, update.progress, now),
-                                );
+                            if last_sent.len() >= MAX_TRACKED_APPS
+                                && !last_sent.contains_key(&update.app_uri)
+                            {
+                                last_sent.clear();
                             }
+                            last_sent.insert(
+                                update.app_uri.clone(),
+                                (update.visible, update.progress, now),
+                            );
                             _ = out.send(update).await;
                         }
                     }

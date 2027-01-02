@@ -47,6 +47,80 @@ pub fn parse_ping(out: &str) -> Option<u64> {
     None
 }
 
+/// Runs `curl` passing the URL over stdin (`-K -`) so credentials or query
+/// tokens never appear in `/proc/*/cmdline`.
+async fn curl_probe(target: &str) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    if target.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("invalid URL".into());
+    }
+    let escaped = target.replace('\\', "\\\\").replace('"', "\\\"");
+    let config = format!("url = \"{escaped}\"\n");
+    let mut child = crate::host::command("curl")
+        .args([
+            "-q",
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code} %{time_total}",
+            "--connect-timeout",
+            "3",
+            "--max-time",
+            "5",
+            "--max-redirs",
+            "5",
+            "-L",
+            "--globoff",
+            "--proto",
+            "=http,https",
+            "--proto-redir",
+            "=http,https",
+            "-K",
+            "-",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("curl: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        _ = stdin.write_all(config.as_bytes()).await;
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let work = async {
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let r1 = async {
+            if let Some(o) = stdout {
+                _ = o.take(4096).read_to_end(&mut out_buf).await;
+            }
+        };
+        let r2 = async {
+            if let Some(e) = stderr {
+                _ = e.take(16384).read_to_end(&mut err_buf).await;
+            }
+        };
+        tokio::join!(r1, r2);
+        let status = child.wait().await.map_err(|e| format!("curl: {e}"))?;
+        if status.success() {
+            Ok(String::from_utf8_lossy(&out_buf).into_owned())
+        } else {
+            Err(String::from_utf8_lossy(&err_buf).trim().to_string())
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(6), work).await {
+        Ok(res) => res,
+        Err(_) => {
+            _ = child.kill().await;
+            _ = child.wait().await;
+            Err("curl: no answer".into())
+        }
+    }
+}
+
 /// Probes a single endpoint.
 pub async fn check_one(ep: &Endpoint) -> Status {
     let target = ep.target.trim();
@@ -54,10 +128,7 @@ pub async fn check_one(ep: &Endpoint) -> Status {
     // What went wrong in a program's own words, or a dash where it said nothing.
     let why = |err: String| err.lines().next().filter(|line| !line.is_empty()).unwrap_or("\u{2014}").to_string();
     let (up, detail) = if target.starts_with("http://") || target.starts_with("https://") {
-        // One address as written ("[1-254]" is no range of them), over the web only, redirects too.
-        let web = ["--globoff", "--proto", "=http,https", "--proto-redir", "=http,https"];
-        let args = [&["-q", "-sS", "-o", "/dev/null", "-w", "%{http_code} %{time_total}", "--max-time", "5", "-L"][..], &web, &["--", target]].concat();
-        match crate::host::output("curl", &args, 6).await {
+        match curl_probe(target).await {
             Ok(out) => match parse_curl(&out) {
                 (up, Some(code), Some(ms)) => (up, format!("HTTP {code} \u{b7} {ms} ms")),
                 (up, Some(code), None) => (up, format!("HTTP {code}")),
@@ -66,8 +137,8 @@ pub async fn check_one(ep: &Endpoint) -> Status {
             Err(err) => (false, why(err)),
         }
     } else {
-        // "--": a target is never read as one of ping's options.
-        match crate::host::output("ping", &["-c", "1", "-W", "3", "--", target], 5).await {
+        // "--": a target is never read as one of ping's options; LC_ALL=C keeps `time=` stable.
+        match crate::host::output("env", &["LC_ALL=C", "ping", "-c", "1", "-W", "3", "--", target], 5).await {
             Ok(out) => (true, parse_ping(&out).map_or_else(String::new, |ms| format!("{ms} ms"))),
             Err(err) => (false, why(err)),
         }
@@ -75,10 +146,14 @@ pub async fn check_one(ep: &Endpoint) -> Status {
     Status { name: name.into(), target: target.into(), up, detail }
 }
 
-/// Probes all endpoints concurrently.
+/// Probes all endpoints concurrently (capped at 8 in flight), preserving order.
 pub async fn check_all(endpoints: Vec<Endpoint>) -> Vec<Status> {
-    let futs = endpoints.iter().map(check_one);
-    futures::future::join_all(futs).await
+    use futures::StreamExt;
+    futures::stream::iter(endpoints)
+        .map(|ep| async move { check_one(&ep).await })
+        .buffered(8)
+        .collect()
+        .await
 }
 
 /// Made-up results for a preview's screenshots.

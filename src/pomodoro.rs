@@ -153,8 +153,8 @@ impl Pomodoro {
         if now < ends {
             return None;
         }
-        // Counted from when it ended, not when we noticed.
-        self.skip(ends);
+        // Counted from now so waking from sleep/freeze doesn't cascade chimes.
+        self.skip(now);
         Some(self.phase)
     }
 }
@@ -181,7 +181,8 @@ pub fn log(days: &mut Days, day: jiff::civil::Date, focused: Duration) -> bool {
     *days.entry(day.to_string()).or_default() += minutes;
     // ISO dates sort as they follow each other.
     if let Ok(first) = day.checked_sub(jiff::Span::new().days(KEPT - 1)) {
-        days.retain(|d, _| *d >= first.to_string());
+        let cutoff = first.to_string();
+        days.retain(|d, _| *d >= cutoff);
     }
     true
 }

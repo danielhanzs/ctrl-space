@@ -208,7 +208,11 @@ impl App {
             .push_maybe(counting)
             .push(widget::container(self.calendar_switch(agenda)).center_x(Length::Fill));
         if !agenda {
-            let grid = container(self.month_grid()).padding(if forward { [0.0, 0.0, 0.0, slide] } else { [0.0, slide, 0.0, 0.0] });
+            let grid = container(crate::shift::moved(
+                self.month_grid(),
+                iced::Vector::new(if forward { slide } else { -slide }, 0.0),
+            ))
+            .clip(true);
             // The wheel over it turns the months.
             column = column.push(wheel(grid, Message::MonthWheel));
         }
@@ -367,7 +371,7 @@ impl App {
             }
             // Where in the track: dragged, it's sought on release.
             if let Some(length) = media.length {
-                let at = self.seek_drag.unwrap_or(media.at().as_secs_f32());
+                let at = self.seek_drag.unwrap_or_else(|| media.at().as_secs_f32());
                 player = player.push(
                     widget::Row::new()
                         .spacing(8)
@@ -857,11 +861,12 @@ impl App {
     /// A weather icon: Full animates all icons at 60 fps; Calm animates only
     /// the hero icon at ~30 fps (keeping hourly/daily/bar icons static cached);
     /// Off keeps every icon static.
+    #[allow(clippy::too_many_arguments)]
     fn weather_icon(&self, condition: weather::Condition, day: bool, size: f32, color: Option<Color>, phase: f32, hero: bool, moon: f32) -> Element<'static, Message> {
         // A clear night's moon is drawn at tonight's phase, moving or not.
         let moonlit = !day && matches!(condition, weather::Condition::Clear | weather::Condition::PartlyCloudy);
         let animated = self.prefs.animate && (!self.prefs.calm || hero);
-        let t = if animated { self.beat().or(moonlit.then_some(0.0)) } else { moonlit.then_some(0.0) };
+        let t = if animated { self.beat().or_else(|| moonlit.then_some(0.0)) } else { moonlit.then_some(0.0) };
         match t {
             Some(t) => iced::widget::canvas(sky::Kept(sky::Glyph { condition, day, t: t + phase, color, moon }))
                 .width(Length::Fixed(size))
@@ -1002,8 +1007,8 @@ impl App {
         }
         if self.prefs.weather_hourly && !hours.is_empty() {
             let hours = match self.prefs.weather_style {
-                HourStyle::Strip => self.hour_strip(w, hours, place_now, inside),
-                HourStyle::Bar => self.hour_bar(w, hours, place_now, inside),
+                HourStyle::Strip => self.hour_strip(w, hours, place_now, inside, moon),
+                HourStyle::Bar => self.hour_bar(w, hours, place_now, inside, moon),
             };
             column = column.push(container(hours).padding([0, 12, 8, 12])).push(widget::divider::horizontal::light());
         }
@@ -1058,7 +1063,8 @@ impl App {
         let at = self.place_now(w, read);
         let today = w.days.first();
         let near = |moment: Option<jiff::civil::DateTime>| moment.map_or(0.0, |m| sky::twilight(at.duration_since(m).as_secs_f32() / 60.0));
-        let (dawn, dusk) = (near(today.and_then(|d| d.sunrise)), near(today.and_then(|d| d.sunset)));
+        let q = |v: f32| (v * 100.0).round() / 100.0;
+        let (dawn, dusk) = (q(near(today.and_then(|d| d.sunrise))), q(near(today.and_then(|d| d.sunset))));
         container(
             iced::widget::Stack::new().push(card).push_under(
                 iced::widget::canvas(sky::Kept(sky::Backdrop { condition: w.condition, day: w.day, t, dawn, dusk })).width(Length::Fill).height(Length::Fill),
@@ -1070,7 +1076,7 @@ impl App {
 
     /// The hours in columns, clock-weather-card's strip: now first, sunrises
     /// and sunsets between, five at a time, scrolled sideways.
-    fn hour_strip<'a>(&'a self, w: &'a Weather, hours: &'a [weather::Hour], place_now: civil::DateTime, inside: f32) -> Element<'a, Message> {
+    fn hour_strip<'a>(&'a self, w: &'a Weather, hours: &'a [weather::Hour], place_now: civil::DateTime, inside: f32, moon: f32) -> Element<'a, Message> {
         let cell = (inside - 4.0 * 4.0) / 5.0;
         let measure = self.prefs.weather_hour_measure;
         let pulse = self.pulse();
@@ -1105,7 +1111,6 @@ impl App {
         } else {
             Vec::new()
         };
-        let moon = crate::moon::phase(self.now.timestamp()) as f32;
         let mut row = widget::Row::new().spacing(4).padding([0, 0, 10, 0]);
         for (i, h) in hours.iter().enumerate() {
             let (label, condition, day, temperature) = if i == 0 {
@@ -1130,7 +1135,7 @@ impl App {
 
     /// The hours as one bar colored by the weather, lovelace-hourly-weather's,
     /// labeled under it every few hours.
-    fn hour_bar<'a>(&'a self, w: &'a Weather, hours: &'a [weather::Hour], place_now: civil::DateTime, inside: f32) -> Element<'a, Message> {
+    fn hour_bar<'a>(&'a self, w: &'a Weather, hours: &'a [weather::Hour], place_now: civil::DateTime, inside: f32, moon: f32) -> Element<'a, Message> {
         use weather::Condition;
         let n = hours.len();
         // Stretches of one weather; night only changes a clear or partly cloudy sky.
@@ -1155,7 +1160,6 @@ impl App {
             .collect();
         let palette = self.prefs.weather_palette;
         let active = cosmic::theme::active();
-        let moon = crate::moon::phase(self.now.timestamp()) as f32;
         let last = visible.len().saturating_sub(1);
         let mut bar = widget::Row::new().height(Length::Fixed(28.0));
         for (i, &(condition, day, len, part)) in visible.iter().enumerate() {
@@ -1225,7 +1229,10 @@ impl App {
         if at > 0 {
             now = now.push(widget::space().width(Length::FillPortion(at)));
         }
-        let now = now.push(line).push(widget::space().width(Length::FillPortion(whole - at)));
+        now = now.push(line);
+        if whole > at {
+            now = now.push(widget::space().width(Length::FillPortion(whole - at)));
+        }
         let mut layers = iced::widget::Stack::new().push(bar).push(sheen);
         if shown >= whole {
             layers = layers.push(now);
@@ -1452,7 +1459,7 @@ impl App {
             .align_y(Alignment::Center)
             .push(small_button("alarm-symbolic", T.snooze_hour.to_string(), Message::NotificationSnooze(n.key)));
         if alone && !n.app.is_empty() {
-            buttons = buttons.push(small_button("notification-disabled-symbolic", i18n::using("mute-app", &[n.app.clone()]), Message::NotificationMute(n.app.clone())));
+            buttons = buttons.push(small_button("notification-disabled-symbolic", i18n::using("mute-app", std::slice::from_ref(&n.app)), Message::NotificationMute(n.app.clone())));
         }
         buttons = buttons.push(button::icon(icons::named("window-close-symbolic")).class(style::card_button()).padding(5).on_press(Message::NotificationDismiss(n.key)));
         let row_bg = button::custom(widget::space().width(Length::Fill).height(Length::Fill))
@@ -1567,7 +1574,7 @@ impl App {
         };
         // The newest on the right, each second or two a bar.
         let grow = self.intro();
-        let history = iced::widget::canvas(sky::Kept(sky::Curve { values: self.cpu_history.iter().copied().collect::<std::sync::Arc<[f32]>>(), grow }))
+        let history = iced::widget::canvas(sky::Kept(sky::Curve { values: self.cpu_curve.clone(), grow }))
             .width(Length::Fill)
             .height(Length::Fixed(32.0));
         let (used, total) = self.sample.map_or((0, 1), |s| s.memory);
@@ -1633,10 +1640,7 @@ impl App {
                 widget::determinate_linear(d.used as f32 / d.total.max(1) as f32 * grow).width(Length::Fill).into(),
             ));
         }
-        // Against the busiest of the last minute, at least 10 kB/s: a
-        // trickle stays low.
-        let most = self.net_history.iter().copied().fold(10e3, f64::max);
-        let traffic = iced::widget::canvas(sky::Kept(sky::Curve { values: self.net_history.iter().map(|b| (b / most) as f32).collect::<std::sync::Arc<[f32]>>(), grow }))
+        let traffic = iced::widget::canvas(sky::Kept(sky::Curve { values: self.net_curve.clone(), grow }))
             .width(Length::Fill)
             .height(Length::Fixed(24.0));
         let mut meta = Vec::new();
@@ -1739,7 +1743,7 @@ impl App {
             .push(
                 widget::text_input("user@host", self.ssh_input.as_str())
                     .on_input(Message::SshInput)
-                    .on_submit(|text| Message::Ssh(text)),
+                    .on_submit(Message::Ssh),
             );
         let row = |name: String, target: String| {
             button::custom(
@@ -1755,13 +1759,14 @@ impl App {
             .on_press(Message::Ssh(name))
         };
         let mut any = false;
-        for recent in self.prefs.recent_ssh.iter().filter(|r| r.to_lowercase().contains(&input)) {
+        for recent in self.prefs.recent_ssh.iter().filter(|r| crate::clipboard::contains_ignore_case(r, &input)) {
             let target = self.ssh_hosts.iter().find(|h| h.name == *recent).map_or(String::new(), |h| h.target.clone());
             column = column.push(row(recent.clone(), target));
             any = true;
         }
         for host in self.ssh_hosts.iter().filter(|h| {
-            !self.prefs.recent_ssh.contains(&h.name) && (h.name.to_lowercase().contains(&input) || h.target.to_lowercase().contains(&input))
+            !self.prefs.recent_ssh.contains(&h.name)
+                && (crate::clipboard::contains_ignore_case(&h.name, &input) || crate::clipboard::contains_ignore_case(&h.target, &input))
         }) {
             column = column.push(row(host.name.clone(), host.target.clone()));
             any = true;
@@ -2092,9 +2097,12 @@ impl App {
             return column.into();
         };
         let key = |u: &services::Unit| format!("{scope}:{}", u.name);
+        let has_key = |items: &[String], name: &str| {
+            items.iter().any(|k| k.strip_prefix(scope).and_then(|rest| rest.strip_prefix(':')) == Some(name))
+        };
         let shown: Vec<&services::Unit> = if self.services_query.trim().is_empty() {
             // Pinned ones, and any that failed.
-            units.iter().filter(|u| u.failed() || self.prefs.pinned_services.contains(&key(u))).collect()
+            units.iter().filter(|u| u.failed() || has_key(&self.prefs.pinned_services, &u.name)).collect()
         } else {
             services::search(units, &self.services_query).into_iter().take(15).collect()
         };
@@ -2105,8 +2113,9 @@ impl App {
             column = column.push(error_text(err));
         }
         for u in shown {
-            let busy = self.services_busy.contains(&key(u));
-            let pinned = self.prefs.pinned_services.contains(&key(u));
+            let u_key = key(u);
+            let busy = self.services_busy.contains(&u_key);
+            let pinned = has_key(&self.prefs.pinned_services, &u.name);
             let (running, failed) = (u.running(), u.failed());
             let about = if u.description.is_empty() { u.sub.clone() } else { format!("{} · {}", u.sub, u.description) };
             let (icon_name, tip, action) = start_stop(running);
@@ -2244,7 +2253,7 @@ impl App {
     /// expanding directly to the tailnet's clients (including this machine).
     pub(super) fn tailscale_view(&self) -> Element<'_, Message> {
         let shown = self.openness("tailscale", self.tailscale_open);
-        let refresh = self.refresh_button("tailscale", false, Message::TailscaleRefresh);
+        let refresh = self.refresh_button("tailscale", self.tailscale_busy, Message::TailscaleRefresh);
         let Some(status) = &self.tailscale else {
             let head_row = widget::Row::new()
                 .spacing(8)
@@ -2655,7 +2664,7 @@ impl App {
             let mut row = widget::Row::new().spacing(8).width(Length::Fill);
             for win in group {
                 let app_icon = self.app_icon_for(&win.app_id).unwrap_or("application-x-executable-symbolic");
-                let icon_handle = icons::app_icon(app_icon);
+                let icon_handle = icons::any(app_icon);
                 let thumb: Element<'_, Message> = if caps.thumbnails {
                     match self.window_thumbs.get(&win.id) {
                         Some(handle) => iced::widget::image(handle.clone()).width(Length::Fill).height(Length::Fixed(92.0)).content_fit(iced::ContentFit::Contain).into(),
@@ -2931,8 +2940,8 @@ impl App {
             }
             // Its last 24 hours, the newest on the right: what was used,
             // or as the bars, what was left.
-            if let Some(levels) = self.usage_curve(p.name) {
-                let values: std::sync::Arc<[f32]> = levels.iter().map(|used| if self.prefs.usage_left { 1.0 - used } else { *used }).collect();
+            if let Some((used, left)) = self.usage_curve_slices(p.name) {
+                let values = if self.prefs.usage_left { left } else { used };
                 column = column.push(iced::widget::canvas(sky::Kept(sky::Curve { values, grow })).width(Length::Fill).height(Length::Fixed(28.0)));
             }
         }
@@ -2981,7 +2990,7 @@ impl App {
                         iced::widget::canvas(sky::Kept(sky::Meter {
                             fill,
                             level: used,
-                            pace,
+                            pace: pace.map(|p| (p * 500.0).round() / 500.0),
                             t: self.moving().filter(|t| (0.6..1.7).contains(t)),
                         }))
                         .width(Length::Fill)
@@ -3274,18 +3283,16 @@ fn equalizer(t: f32) -> Element<'static, Message> {
         ) -> Vec<iced::widget::canvas::Geometry> {
             let mut frame = iced::widget::canvas::Frame::new(renderer, bounds.size());
             let accent = Color::from(theme.cosmic().accent_color());
-            for i in 0..4 {
-                let level = ((self.0 * (5.0 + i as f32 * 1.7) + i as f32 * 1.3).sin() * 0.5 + 0.5).max(0.15);
-                let h = 12.0 * level;
-                let x = i as f32 * 5.0;
-                let y = 12.0 - h;
-                let bar = iced::widget::canvas::Path::rounded_rectangle(
-                    iced::Point::new(x, y),
-                    iced::Size::new(3.0, h),
-                    1.5.into(),
-                );
-                frame.fill(&bar, accent);
-            }
+            let bars = iced::widget::canvas::Path::new(|b| {
+                for i in 0..4 {
+                    let level = ((self.0 * (5.0 + i as f32 * 1.7) + i as f32 * 1.3).sin() * 0.5 + 0.5).max(0.15);
+                    let h = 12.0 * level;
+                    let x = i as f32 * 5.0;
+                    let y = 12.0 - h;
+                    b.rounded_rectangle(iced::Point::new(x, y), iced::Size::new(3.0, h), 1.5.into());
+                }
+            });
+            frame.fill(&bars, accent);
             vec![frame.into_geometry()]
         }
     }
@@ -3335,7 +3342,7 @@ fn notification_icon(n: &Notification, size: u16) -> Option<Element<'_, Message>
     } else if n.icon.is_empty() {
         return None;
     } else {
-        icon::icon(icons::app_icon(n.icon.as_str())).size(size).into()
+        icon::icon(icons::any(n.icon.as_str())).size(size).into()
     })
 }
 
@@ -3415,39 +3422,36 @@ fn moon_mark<'a>(full: bool, on_accent: bool) -> Element<'a, Message> {
 }
 
 /// A carousel's dots, one per item: the current one in the accent, the rest
-/// faint, lighting up under the pointer; a click on one goes there.
+/// faint; a click on one goes there.
 pub(super) fn carousel_dots<'a>(count: usize, current: usize, on_pick: impl Fn(usize) -> Message) -> Element<'a, Message> {
     let mut row = widget::Row::new().spacing(0).align_y(Alignment::Center);
     for i in 0..count {
         let on = i == current;
-        // The button is the dot: its own color by its state, in a wider
-        // ring of padding that takes the click.
-        let dot = button::custom(widget::space().width(Length::Fixed(7.0)).height(Length::Fixed(7.0)))
-            .padding(0)
-            .class(theme::Button::Custom {
-                active: Box::new(move |_, t| dot_style(t, on, false)),
-                disabled: Box::new(move |t| dot_style(t, on, false)),
-                hovered: Box::new(move |_, t| dot_style(t, on, true)),
-                pressed: Box::new(move |_, t| dot_style(t, on, true)),
-            })
+        // One clickable button wrapping a 7×7 dot with generous padding so clicks
+        // fire `on_pick(i)` exactly once without enlarging the visible dot.
+        let dot = container(widget::space().width(Length::Fixed(7.0)).height(Length::Fixed(7.0)))
+            .width(Length::Fixed(7.0))
+            .height(Length::Fixed(7.0))
+            .class(theme::Container::custom(move |t| {
+                let cosmic = t.cosmic();
+                let color = if on {
+                    Color::from(cosmic.accent_color())
+                } else {
+                    Color::from(cosmic.on_bg_color()).scale_alpha(0.3)
+                };
+                container::Style {
+                    background: Some(iced::Background::Color(color)),
+                    border: iced::Border { radius: 4.0.into(), ..Default::default() },
+                    ..Default::default()
+                }
+            }));
+        let btn = button::custom(dot)
+            .padding([6, 5])
+            .class(style::card_button())
             .on_press(on_pick(i));
-        // The ring round it takes the click too: the dot alone is small.
-        row = row.push(widget::mouse_area(container(dot).padding([6, 5])).on_press(on_pick(i)));
+        row = row.push(btn);
     }
     container(row).center_x(Length::Fill).into()
-}
-
-fn dot_style(theme: &cosmic::Theme, on: bool, hovered: bool) -> button::Style {
-    let cosmic = theme.cosmic();
-    let color = match (on, hovered) {
-        (true, _) => Color::from(cosmic.accent_color()),
-        (false, true) => Color::from(cosmic.accent_color()).scale_alpha(0.6),
-        (false, false) => Color::from(cosmic.on_bg_color()).scale_alpha(0.3),
-    };
-    let mut style = button::Style::new();
-    style.background = Some(color.into());
-    style.border_radius = 3.5.into();
-    style
 }
 
 /// The mark of an app recording or filming: a small dot in `color`.

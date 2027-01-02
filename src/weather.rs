@@ -256,18 +256,24 @@ pub fn countdown(at: civil::DateTime, days: &[Day]) -> Option<(bool, u32)> {
 }
 
 fn parse(data: &Value, place: &str, fahrenheit: bool) -> Option<Weather> {
+    fn column<'a>(obj: &'a Value, key: &str) -> &'a [Value] {
+        obj[key].as_array().map(Vec::as_slice).unwrap_or(&[])
+    }
     let now = &data["current"];
     let daily = &data["daily"];
-    let column = |key: &str| daily[key].as_array().cloned().unwrap_or_default();
-    let (dates, codes, highs, lows) =
-        (column("time"), column("weather_code"), column("temperature_2m_max"), column("temperature_2m_min"));
+    let (dates, codes, highs, lows) = (
+        column(daily, "time"),
+        column(daily, "weather_code"),
+        column(daily, "temperature_2m_max"),
+        column(daily, "temperature_2m_min"),
+    );
     let (chances, sums, winds, uvs, rises, sets) = (
-        column("precipitation_probability_max"),
-        column("precipitation_sum"),
-        column("wind_speed_10m_max"),
-        column("uv_index_max"),
-        column("sunrise"),
-        column("sunset"),
+        column(daily, "precipitation_probability_max"),
+        column(daily, "precipitation_sum"),
+        column(daily, "wind_speed_10m_max"),
+        column(daily, "uv_index_max"),
+        column(daily, "sunrise"),
+        column(daily, "sunset"),
     );
     let number = |list: &[Value], i: usize| list.get(i).and_then(|v| v.as_f64()).unwrap_or(0.0);
     let moment = |list: &[Value], i: usize| list.get(i).and_then(|v| v.as_str()?.parse().ok());
@@ -278,27 +284,26 @@ fn parse(data: &Value, place: &str, fahrenheit: bool) -> Option<Weather> {
                 condition: Condition::from_code(codes.get(i)?.as_u64()?),
                 high: highs.get(i)?.as_f64()?,
                 low: lows.get(i)?.as_f64()?,
-                chance: number(&chances, i) as u64,
-                precipitation: number(&sums, i),
-                wind: number(&winds, i),
-                uv: number(&uvs, i),
-                sunrise: moment(&rises, i),
-                sunset: moment(&sets, i),
+                chance: number(chances, i) as u64,
+                precipitation: number(sums, i),
+                wind: number(winds, i),
+                uv: number(uvs, i),
+                sunrise: moment(rises, i),
+                sunset: moment(sets, i),
             })
         })
         .collect();
     let hourly = &data["hourly"];
-    let column = |key: &str| hourly[key].as_array().cloned().unwrap_or_default();
     let (times, codes, temperatures, chances, amounts, winds, is_day, humidities, uvs) = (
-        column("time"),
-        column("weather_code"),
-        column("temperature_2m"),
-        column("precipitation_probability"),
-        column("precipitation"),
-        column("wind_speed_10m"),
-        column("is_day"),
-        column("relative_humidity_2m"),
-        column("uv_index"),
+        column(hourly, "time"),
+        column(hourly, "weather_code"),
+        column(hourly, "temperature_2m"),
+        column(hourly, "precipitation_probability"),
+        column(hourly, "precipitation"),
+        column(hourly, "wind_speed_10m"),
+        column(hourly, "is_day"),
+        column(hourly, "relative_humidity_2m"),
+        column(hourly, "uv_index"),
     );
     let hours = (0..times.len())
         .filter_map(|i| {
@@ -310,17 +315,20 @@ fn parse(data: &Value, place: &str, fahrenheit: bool) -> Option<Weather> {
                 temperature: temperatures.get(i)?.as_f64()?,
                 chance: chances.get(i).and_then(|c| c.as_u64()).unwrap_or(0),
                 precipitation: amounts.get(i).and_then(|p| p.as_f64()).unwrap_or(0.0),
-                wind: number(&winds, i),
-                humidity: number(&humidities, i) as u64,
-                uv: number(&uvs, i),
+                wind: number(winds, i),
+                humidity: number(humidities, i) as u64,
+                uv: number(uvs, i),
             })
         })
         .take(48)
         .collect::<Vec<Hour>>();
     let quarterly = &data["minutely_15"];
-    let column = |key: &str| quarterly[key].as_array().cloned().unwrap_or_default();
-    let (times, codes, temperatures, amounts) =
-        (column("time"), column("weather_code"), column("temperature_2m"), column("precipitation"));
+    let (times, codes, temperatures, amounts) = (
+        column(quarterly, "time"),
+        column(quarterly, "weather_code"),
+        column(quarterly, "temperature_2m"),
+        column(quarterly, "precipitation"),
+    );
     let quarters = (0..times.len())
         .filter_map(|i| {
             Some(Quarter {

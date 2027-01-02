@@ -47,30 +47,58 @@ pub async fn open() -> Option<Vec<Task>> {
 }
 
 async fn read() -> zbus::Result<Vec<Task>> {
+    use futures::StreamExt;
     let conn = crate::bus::session().await?;
-    let mut tasks = Vec::new();
-    for (list, list_id, list_name) in crate::calendar::open_named(&conn, "Task List", "OpenTaskList").await? {
-        let reply = conn
-            .call_method(Some(list.0.as_str()), &list.1, Some(CALENDAR), "GetObjectList", &("#t",))
-            .await
-            .and_then(|r| r.body().deserialize::<Vec<String>>().map_err(Into::into));
-        match reply {
-            Ok(objects) => tasks.extend(objects.into_iter().filter_map(|ics| {
-                let open = parse(&ics)?;
-                Some(Task {
-                    uid: open.uid,
-                    summary: open.summary,
-                    due: open.due,
-                    created: open.created,
-                    list_id: list_id.clone(),
-                    list_name: list_name.clone(),
-                    list: list.clone(),
-                    ics,
-                })
-            })),
-            Err(err) => tracing::warn!("task list: {err}"),
-        }
-    }
+    let lists = crate::calendar::open_named(&conn, "Task List", "OpenTaskList").await?;
+    let per_list: Vec<Vec<Task>> = futures::stream::iter(lists)
+        .map(|(list, list_id, list_name)| {
+            let conn = conn.clone();
+            async move {
+                let query_res = conn
+                    .call_method(
+                        Some(list.0.as_str()),
+                        &list.1,
+                        Some(CALENDAR),
+                        "GetObjectList",
+                        &("(not (is-completed?))",),
+                    )
+                    .await
+                    .and_then(|r| r.body().deserialize::<Vec<String>>());
+                let reply = match query_res {
+                    Ok(objects) => Ok(objects),
+                    Err(_) => conn
+                        .call_method(Some(list.0.as_str()), &list.1, Some(CALENDAR), "GetObjectList", &("#t",))
+                        .await
+                        .and_then(|r| r.body().deserialize::<Vec<String>>()),
+                };
+                match reply {
+                    Ok(objects) => objects
+                        .into_iter()
+                        .filter_map(|ics| {
+                            let open = parse(&ics)?;
+                            Some(Task {
+                                uid: open.uid,
+                                summary: open.summary,
+                                due: open.due,
+                                created: open.created,
+                                list_id: list_id.clone(),
+                                list_name: list_name.clone(),
+                                list: list.clone(),
+                                ics,
+                            })
+                        })
+                        .collect(),
+                    Err(err) => {
+                        tracing::warn!("task list: {err}");
+                        Vec::new()
+                    }
+                }
+            }
+        })
+        .buffer_unordered(6)
+        .collect()
+        .await;
+    let mut tasks: Vec<Task> = per_list.into_iter().flatten().collect();
     sort(&mut tasks, TaskSort::Due);
     Ok(tasks)
 }
@@ -244,23 +272,24 @@ fn parse(ics: &str) -> Option<Open> {
     let (mut uid, mut summary, mut due, mut done, mut todo) = (String::new(), None, None, false, false);
     // When it was added; else when it was last written, which every one has.
     let (mut created, mut stamped) = (None, None);
-    let mut inner = 0;
+    let mut inner: usize = 0;
     for line in unfold(ics).lines() {
         match line {
             "BEGIN:VTODO" => todo = true,
             "END:VTODO" => break,
             _ if !todo => {}
             _ if line.starts_with("BEGIN:") => inner += 1,
-            _ if line.starts_with("END:") => inner -= 1,
+            _ if line.starts_with("END:") => inner = inner.saturating_sub(1),
             _ if inner > 0 => {}
             _ => {
                 let Some((name, value)) = line.split_once(':') else { continue };
-                match name.split(';').next().unwrap_or(name) {
+                let (key, params) = name.split_once(';').unwrap_or((name, ""));
+                match key {
                     "UID" => uid = value.to_string(),
                     "SUMMARY" => summary = Some(value.replace("\\,", ",").replace("\\;", ";").replace("\\n", " ")),
                     "STATUS" => done |= value == "COMPLETED" || value == "CANCELLED",
                     "COMPLETED" => done = true,
-                    "DUE" => due = due_day(value),
+                    "DUE" => due = due_day(value, params),
                     "CREATED" => created = Some(value.to_string()),
                     "DTSTAMP" => stamped = Some(value.to_string()),
                     _ => {}
@@ -271,12 +300,22 @@ fn parse(ics: &str) -> Option<Open> {
     (todo && !done).then(|| Open { uid, summary: summary.unwrap_or_default(), due, created: created.or(stamped).unwrap_or_default() })
 }
 
-/// "20261110", or "20261110T120000" (floating), or "…Z" (UTC, so the day
-/// here may differ).
-fn due_day(value: &str) -> Option<civil::Date> {
+/// "20261110", or "20261110T120000" (floating or `TZID=...`), or "…Z" (UTC,
+/// so the day here may differ).
+fn due_day(value: &str, params: &str) -> Option<civil::Date> {
     if let Some(utc) = value.strip_suffix('Z') {
         let at = civil::DateTime::strptime("%Y%m%dT%H%M%S", utc).ok()?;
         return Some(at.to_zoned_datetime(jiff::tz::TimeZone::UTC).ok()?.with_time_zone(jiff::tz::TimeZone::system()).date());
+    }
+    if let Some(tzid) = params
+        .split(';')
+        .find_map(|p| p.strip_prefix("TZID="))
+        .map(|s| s.trim_matches('"'))
+        && let Ok(tz) = jiff::tz::TimeZone::get(tzid)
+        && let Ok(at) = civil::DateTime::strptime("%Y%m%dT%H%M%S", value)
+        && let Ok(zoned) = at.to_zoned_datetime(tz)
+    {
+        return Some(zoned.with_time_zone(jiff::tz::TimeZone::system()).date());
     }
     civil::Date::strptime("%Y%m%d", value.get(..8)?).ok()
 }
@@ -285,7 +324,7 @@ fn due_day(value: &str) -> Option<civil::Date> {
 /// status lines replaced, wherever the VTODO sits.
 fn done(ics: &str, now: &str) -> String {
     let mut out = Vec::new();
-    let (mut todo, mut inner) = (false, 0);
+    let (mut todo, mut inner): (bool, usize) = (false, 0);
     for line in unfold(ics).lines() {
         let own = todo && inner == 0;
         match line {
@@ -295,7 +334,7 @@ fn done(ics: &str, now: &str) -> String {
                 todo = false;
             }
             _ if todo && line.starts_with("BEGIN:") => inner += 1,
-            _ if todo && line.starts_with("END:") => inner -= 1,
+            _ if todo && line.starts_with("END:") => inner = inner.saturating_sub(1),
             _ => {}
         }
         let name = line.split([':', ';']).next().unwrap_or("");
@@ -414,5 +453,22 @@ mod tests {
         assert_eq!((minimal.uid.as_str(), minimal.summary.as_str(), minimal.due), ("", "", None));
         let cancelled = "BEGIN:VTODO\r\nUID:2\r\nSUMMARY:Old\r\nSTATUS:CANCELLED\r\nEND:VTODO";
         assert!(parse(cancelled).is_none());
+    }
+
+    #[test]
+    fn due_day_respects_tzid_and_done_ignores_stray_end() {
+        let local_tz = jiff::tz::TimeZone::system();
+        let expected = "2026-11-10T22:00:00[America/Los_Angeles]"
+            .parse::<jiff::ZonedDateTime>()
+            .unwrap()
+            .with_time_zone(local_tz)
+            .date();
+        let parsed = due_day("20261110T220000", "TZID=America/Los_Angeles");
+        assert_eq!(parsed, Some(expected));
+        // Stray END: line must not underflow inner depth and skip STATUS replacement.
+        let malformed = "BEGIN:VTODO\r\nUID:9\r\nEND:UNKNOWN\r\nSTATUS:NEEDS-ACTION\r\nEND:VTODO";
+        let ticked = done(malformed, "20261110T080000Z");
+        assert!(!ticked.contains("STATUS:NEEDS-ACTION"));
+        assert!(ticked.contains("STATUS:COMPLETED"));
     }
 }
